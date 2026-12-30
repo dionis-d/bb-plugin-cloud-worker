@@ -133,25 +133,40 @@ function resolvePathForPlatform(
     : pathApi.resolve(baseDir, targetPath);
 }
 
-async function resolveInvokingHostId(
+async function resolveInvokingContext(
   bb: BbPluginApi,
   threadId: string | undefined,
   signal: AbortSignal | undefined,
-): Promise<string> {
+): Promise<{
+  hostId: string;
+  parentThreadId: string | null;
+  relayThreadId: string | null;
+}> {
+  let parentThreadId: string | null = threadId ?? null;
+  let relayThreadId: string | null = null;
+
   if (threadId) {
     const thread = await bb.sdk.threads.get({ threadId, signal });
+    if (thread.parentThreadId && thread.originPluginId === "cloud-worker") {
+      parentThreadId = thread.parentThreadId;
+      relayThreadId = threadId;
+    }
     if (thread.environmentId) {
       const env = await bb.sdk.environments.get({
         environmentId: thread.environmentId,
         signal,
       });
-      return env.hostId;
+      return { hostId: env.hostId, parentThreadId, relayThreadId };
     }
   }
 
   const sysConfig = await bb.sdk.system.config({ signal });
   if (sysConfig.primaryHostId) {
-    return sysConfig.primaryHostId;
+    return {
+      hostId: sysConfig.primaryHostId,
+      parentThreadId,
+      relayThreadId,
+    };
   }
 
   throw new PluginCliError("could not resolve the invoking host", {
@@ -405,11 +420,8 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 });
               }
 
-              const hostId = await resolveInvokingHostId(
-                bb,
-                ctx.threadId,
-                ctx.signal,
-              );
+              const { hostId, parentThreadId, relayThreadId } =
+                await resolveInvokingContext(bb, ctx.threadId, ctx.signal);
               const resolvedTaskPath = resolvePathForPlatform(
                 options["task-file"],
                 targetCwd,
@@ -620,8 +632,8 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 tier: resolved.tier,
                 model: resolved.model,
                 effort: resolved.effort,
-                parentThreadId: ctx.threadId ?? null,
-                relayThreadId: null,
+                parentThreadId,
+                relayThreadId,
                 startedAt: now().toISOString(),
               };
 
@@ -762,9 +774,14 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
 
               const timeoutMinutes =
                 options.timeout ?? currentSettings.timeoutMinutes;
+              const resolvedTaskFile = resolvePathForPlatform(
+                options["task-file"],
+                ctx.cwd ?? repoDir,
+                platform,
+              );
               const prompt = buildRelayPrompt({
                 repoDir,
-                taskFile: options["task-file"],
+                taskFile: resolvedTaskFile,
                 name,
                 mode,
                 tier: resolved.tier,

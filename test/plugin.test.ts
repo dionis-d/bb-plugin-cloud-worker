@@ -733,4 +733,136 @@ describe("cloud-worker plugin", () => {
 
     await harness.lifecycle.dispose();
   });
+
+  it("records both parentThreadId and relayThreadId when start runs inside a cloud-worker relay thread", async () => {
+    const relayThread = makeThreadResponse({
+      id: "thr_relay_7",
+      projectId: "proj_main",
+      environmentId: "env_main",
+      parentThreadId: "thr_coord",
+      originPluginId: "cloud-worker",
+    });
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      sdk: {
+        threads: { get: async () => relayThread },
+        environments: { get: async () => makeFakeEnvironment({ id: "env_main", hostId: "host_1" }) },
+        files: {
+          read: async () => ({
+            path: "/repos/demo/task.md",
+            content: "Run lint.",
+            contentEncoding: "utf8" as const,
+            sha256: "abc",
+            sizeBytes: 9,
+          }),
+          write: async (args) => ({
+            outcome: "written" as const,
+            sha256: "def",
+            sizeBytes: args.content.length,
+          }),
+          remove: async () => ({ removed: true }),
+        },
+        terminals: {
+          create: async () => makeFakeTerminalSession("term_relay"),
+          input: async () => makeFakeTerminalSession("term_relay"),
+          output: async () => ({
+            chunks: [
+              {
+                seq: 1,
+                dataBase64: Buffer.from(
+                  "Created cloud session: relayed\nView: https://claude.ai/code/session_01Relayed\n",
+                  "utf8",
+                ).toString("base64"),
+              },
+            ],
+            closeReason: null,
+            exitCode: null,
+            nextSeq: 2,
+            status: "running" as const,
+            truncated: false,
+          }),
+          close: async () => makeFakeTerminalSession("term_relay"),
+        },
+      },
+    });
+
+    await createPlugin({
+      git: makeGitInspector({ repoRoot: "/repos/demo", commit: "cafebabe" }),
+      platform: "linux",
+      tempDir: () => "/tmp",
+      sleep: async () => {},
+      now: () => new Date("2026-12-30T22:15:00.000Z"),
+    })(bb);
+
+    const res = await harness.behavior.runCli(
+      [
+        "start",
+        "--task-file",
+        "/repos/demo/task.md",
+        "--name",
+        "relayed",
+        "--read-only",
+        "--json",
+      ],
+      { cwd: "/repos/demo", threadId: "thr_relay_7" },
+    );
+
+    expect(res.exitCode).toBe(0);
+    expect(JSON.parse(res.stdout)).toMatchObject({
+      sessionId: "session_01Relayed",
+      parentThreadId: "thr_coord",
+      relayThreadId: "thr_relay_7",
+    });
+
+    const listRes = await harness.behavior.runCli(["list", "--json"]);
+    expect(JSON.parse(listRes.stdout).runs[0]).toMatchObject({
+      sessionId: "session_01Relayed",
+      parentThreadId: "thr_coord",
+      relayThreadId: "thr_relay_7",
+    });
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("resolves a relative --task-file in spawn against the caller working directory", async () => {
+    const parentThread = makeThreadResponse({
+      id: "thr_coord",
+      projectId: "proj_main",
+      environmentId: "env_main",
+    });
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      sdk: {
+        threads: { get: async () => parentThread },
+        environments: {
+          get: async () =>
+            makeFakeEnvironment({ id: "env_main", path: "/repos/proj" }),
+        },
+      },
+    });
+
+    await createPlugin({ platform: "linux" })(bb);
+
+    const res = await harness.behavior.runCli(
+      [
+        "spawn",
+        "--task-file",
+        "tasks/gate.md",
+        "--name",
+        "rel-task",
+        "--read-only",
+        "--dry-run",
+        "--json",
+      ],
+      { cwd: "/tmp/storage", threadId: "thr_coord" },
+    );
+
+    expect(res.exitCode).toBe(0);
+    const body = JSON.parse(res.stdout);
+    expect(body.spawn.prompt).toContain("--task-file /tmp/storage/tasks/gate.md");
+
+    await harness.lifecycle.dispose();
+  });
 });
