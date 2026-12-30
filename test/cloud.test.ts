@@ -1,0 +1,357 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEFAULT_CLOUD_WORKER_SETTINGS,
+  MAX_TASK_DOCUMENT_CHARS,
+  buildCloudCommand,
+  buildRelayPrompt,
+  buildTaskDocument,
+  isInteractivePrompt,
+  parseCloudSessionOutput,
+  resolveExecution,
+  validateBranch,
+  validateEffort,
+  validateModel,
+  validateSessionName,
+  type CloudRun,
+} from "../src/cloud.ts";
+import { createGitInspector } from "../src/git.ts";
+import { getRun, listRuns, runKey, saveRun, type RunKvStore } from "../src/runs.ts";
+
+function createMemoryKv(): RunKvStore & { data: Map<string, unknown> } {
+  const data = new Map<string, unknown>();
+  return {
+    data,
+    async get<T>(key: string): Promise<T | undefined> {
+      return data.get(key) as T | undefined;
+    },
+    async set(key: string, value: unknown): Promise<void> {
+      data.set(key, structuredClone(value));
+    },
+    async list(prefix = ""): Promise<string[]> {
+      return [...data.keys()].filter((key) => key.startsWith(prefix));
+    },
+  };
+}
+
+function makeRun(overrides: Partial<CloudRun> = {}): CloudRun {
+  return {
+    sessionId: "session_01AbC",
+    url: "https://claude.ai/code/session_01AbC",
+    name: "unit-tests",
+    repoPath: "/repo",
+    commit: "abcdef1234567890",
+    branch: "feat/tests",
+    tier: "standard",
+    model: "sonnet",
+    effort: "medium",
+    parentThreadId: "thr_parent",
+    relayThreadId: null,
+    startedAt: "2026-12-30T20:00:00.000Z",
+    ...overrides,
+  };
+}
+
+describe("resolveExecution", () => {
+  it("defaults to standard tier settings", () => {
+    expect(resolveExecution(DEFAULT_CLOUD_WORKER_SETTINGS)).toEqual({
+      tier: "standard",
+      model: "sonnet",
+      effort: "medium",
+    });
+  });
+
+  it("uses heavy tier defaults when tier is heavy", () => {
+    expect(
+      resolveExecution(DEFAULT_CLOUD_WORKER_SETTINGS, { tier: "heavy" }),
+    ).toEqual({
+      tier: "heavy",
+      model: "opus",
+      effort: "high",
+    });
+  });
+
+  it("allows explicit model and effort overrides on top of tier defaults", () => {
+    expect(
+      resolveExecution(DEFAULT_CLOUD_WORKER_SETTINGS, {
+        tier: "standard",
+        model: "opus[1m]",
+        effort: "xhigh",
+      }),
+    ).toEqual({
+      tier: "standard",
+      model: "opus[1m]",
+      effort: "xhigh",
+    });
+  });
+});
+
+describe("boundary validators", () => {
+  it("validates session names", () => {
+    expect(validateSessionName("fix-api_1")).toBe("fix-api_1");
+    expect(() => validateSessionName("bad name")).toThrow();
+    expect(() => validateSessionName("bad/name")).toThrow();
+    expect(() => validateSessionName("")).toThrow();
+  });
+
+  it("validates branches and rejects protected or unsafe names", () => {
+    expect(validateBranch("feat/cloud-worker_1.0")).toBe("feat/cloud-worker_1.0");
+    expect(() => validateBranch("main")).toThrow();
+    expect(() => validateBranch("master")).toThrow();
+    expect(() => validateBranch("MAIN")).toThrow();
+    expect(() => validateBranch("feat..bad")).toThrow();
+    expect(() => validateBranch("-leading-dash")).toThrow();
+    expect(() => validateBranch("/leading-slash")).toThrow();
+    expect(() => validateBranch("trailing-slash/")).toThrow();
+    expect(() => validateBranch("a//b")).toThrow();
+    expect(() => validateBranch("feat bad")).toThrow();
+  });
+
+  it("validates models and effort levels", () => {
+    expect(validateModel("sonnet")).toBe("sonnet");
+    expect(validateModel("opus[1m]")).toBe("opus[1m]");
+    expect(validateModel("claude-haiku-5-5")).toBe("claude-haiku-5-5");
+    expect(() => validateModel("bad model")).toThrow();
+    expect(() => validateModel("sonnet;rm")).toThrow();
+
+    expect(validateEffort("low")).toBe("low");
+    expect(validateEffort("max")).toBe("max");
+    expect(() => validateEffort("turbo")).toThrow();
+  });
+});
+
+describe("buildTaskDocument", () => {
+  it("prepends branch safety rules and extra rules before the task body", () => {
+    const doc = buildTaskDocument({
+      mode: { kind: "branch", branch: "feat/cloud-plugin" },
+      taskBody: "Run npm test and fix failures.",
+      extraRules: "- Keep diffs under 200 lines.",
+    });
+
+    expect(doc).toContain("Work on the branch feat/cloud-plugin.");
+    expect(doc).toContain("Never push to master, main or any other branch.");
+    expect(doc).toContain("Never force-push.");
+    expect(doc).toContain("Do not open, merge or close a pull request.");
+    expect(doc).toContain("Do not run a release or a deployment.");
+    expect(doc).toContain("Do not print values of environment variables or secrets.");
+    expect(doc).toContain("Never skip Git hooks or other hooks.");
+    expect(doc).toContain("- Keep diffs under 200 lines.");
+    expect(doc).toContain("\n\nTask:\nRun npm test and fix failures.");
+  });
+
+  it("prepends read-only rules when mode is read-only", () => {
+    const doc = buildTaskDocument({
+      mode: { kind: "read-only" },
+      taskBody: "Run typecheck.",
+      extraRules: "   ",
+    });
+
+    expect(doc).toContain("This is a read-only task.");
+    expect(doc).not.toContain("Work on the branch");
+    expect(doc).toContain("\n\nTask:\nRun typecheck.");
+  });
+
+  it("rejects empty task bodies and documents over 30,000 characters", () => {
+    expect(() =>
+      buildTaskDocument({ mode: { kind: "read-only" }, taskBody: "  \n " }),
+    ).toThrow();
+
+    expect(() =>
+      buildTaskDocument({
+        mode: { kind: "read-only" },
+        taskBody: "a".repeat(MAX_TASK_DOCUMENT_CHARS),
+      }),
+    ).toThrow(/30000/);
+  });
+});
+
+describe("buildCloudCommand", () => {
+  it("places --model and --effort before --cloud on win32", () => {
+    const cmd = buildCloudCommand({
+      cwd: "C:\\repos\\app",
+      taskFile: "C:\\temp\\task.md",
+      name: "lint-fix",
+      model: "sonnet",
+      effort: "medium",
+      platform: "win32",
+    });
+
+    expect(cmd).toBe(
+      "Set-Location -LiteralPath 'C:\\repos\\app'; claude --model 'sonnet' --effort 'medium' --cloud (Get-Content -Raw -LiteralPath 'C:\\temp\\task.md') --name 'lint-fix'",
+    );
+  });
+
+  it("rejects single quotes in Windows paths", () => {
+    expect(() =>
+      buildCloudCommand({
+        cwd: "C:\\user's\\repo",
+        taskFile: "C:\\temp\\task.md",
+        name: "lint-fix",
+        model: "sonnet",
+        effort: "medium",
+        platform: "win32",
+      }),
+    ).toThrow(/single quote/i);
+  });
+
+  it("single-quote-escapes paths and places --model and --effort before --cloud on POSIX", () => {
+    const cmd = buildCloudCommand({
+      cwd: "/home/dev/o'reilly/app",
+      taskFile: "/tmp/it's-task.md",
+      name: "heavy-refactor",
+      model: "opus",
+      effort: "high",
+      platform: "linux",
+    });
+
+    expect(cmd).toBe(
+      `cd '/home/dev/o'\\''reilly/app' && claude --model 'opus' --effort 'high' --cloud "$(cat '/tmp/it'\\''s-task.md')" --name 'heavy-refactor'`,
+    );
+  });
+});
+
+describe("parseCloudSessionOutput and isInteractivePrompt", () => {
+  it("strips ANSI escapes, extracts session id/url, and filters boilerplate notes", () => {
+    const raw = [
+      "claude --model 'sonnet' --effort 'medium' --cloud ...",
+      "\x1b[32mCreated cloud session: lint-fix\x1b[0m",
+      "\x1b[36mView: https://claude.ai/code/session_01XyZ99?from=cli\x1b[0m",
+      "Resume with: claude --teleport session_01XyZ99",
+      "This checkout is on a detached HEAD.",
+      "PS C:\\repo>",
+    ].join("\r\n");
+
+    expect(parseCloudSessionOutput(raw)).toEqual({
+      sessionId: "session_01XyZ99",
+      url: "https://claude.ai/code/session_01XyZ99",
+      notes: ["This checkout is on a detached HEAD."],
+    });
+  });
+
+  it("returns undefined when no cloud session was created", () => {
+    expect(parseCloudSessionOutput("Error: not authenticated")).toBeUndefined();
+    expect(parseCloudSessionOutput("Created cloud session: pending")).toBeUndefined();
+  });
+
+  it("detects trust and confirmation prompts even with ANSI codes", () => {
+    expect(isInteractivePrompt("\x1b[1mDo you trust this folder?\x1b[0m")).toBe(true);
+    expect(isInteractivePrompt("Trustthisfolder?")).toBe(true);
+    expect(isInteractivePrompt("Continue (y/n)?")).toBe(true);
+    expect(isInteractivePrompt("❯ 1. Yes, I trust this folder")).toBe(true);
+    expect(isInteractivePrompt("Created cloud session: x\nView: https://claude.ai/code/session_1")).toBe(false);
+  });
+});
+
+describe("buildRelayPrompt", () => {
+  it("includes exact start command, polling interval, timeout, and safety rules", () => {
+    const prompt = buildRelayPrompt({
+      repoDir: "C:\\repos\\my app",
+      taskFile: "C:\\temp\\task.md",
+      name: "api-tests",
+      mode: { kind: "branch", branch: "feat/api-tests" },
+      tier: "heavy",
+      model: "opus",
+      effort: "high",
+      pollIntervalSeconds: 90,
+      timeoutMinutes: 45,
+    });
+
+    expect(prompt).toContain("bb cloud-worker start");
+    expect(prompt).toContain("--branch feat/api-tests");
+    expect(prompt).toContain("--tier heavy --model opus --effort high");
+    expect(prompt).toContain("mcp__claude-code-remote__list_events");
+    expect(prompt).toContain("every 90 seconds");
+    expect(prompt).toContain("after 45 minutes");
+    expect(prompt).toContain("[turn ended ...]");
+    expect(prompt).toContain("Never answer folder trust or confirmation prompts");
+    expect(prompt).toContain("Never stop bun, node, or docker processes by name");
+    expect(prompt).toContain("word-for-word");
+  });
+});
+
+describe("runs KV store", () => {
+  it("stores concurrent runs under independent keys without overwriting each other", async () => {
+    const kv = createMemoryKv();
+    const runs = [
+      makeRun({ sessionId: "session_A", startedAt: "2026-12-30T10:00:00.000Z" }),
+      makeRun({ sessionId: "session_B", startedAt: "2026-12-30T12:00:00.000Z" }),
+      makeRun({ sessionId: "session_C", startedAt: "2026-12-30T11:00:00.000Z" }),
+    ];
+
+    await Promise.all(runs.map((run) => saveRun(kv, run)));
+
+    expect(kv.data.has(runKey("session_A"))).toBe(true);
+    expect(kv.data.has(runKey("session_B"))).toBe(true);
+    expect(kv.data.has(runKey("session_C"))).toBe(true);
+    expect(await getRun(kv, "session_B")).toEqual(runs[1]);
+
+    const listed = await listRuns(kv);
+    expect(listed.map((r) => r.sessionId)).toEqual([
+      "session_B",
+      "session_C",
+      "session_A",
+    ]);
+  });
+
+  it("skips malformed rows and enforces limit cap of 100", async () => {
+    const kv = createMemoryKv();
+    await kv.set("run:broken", { sessionId: 123 });
+    await kv.set("other:key", { unrelated: true });
+    for (let i = 0; i < 105; i += 1) {
+      await saveRun(
+        kv,
+        makeRun({
+          sessionId: `session_${String(i).padStart(3, "0")}`,
+          startedAt: new Date(Date.UTC(2026, 11, 30, 0, i, 0)).toISOString(),
+        }),
+      );
+    }
+
+    const capped = await listRuns(kv, { limit: 500 });
+    expect(capped).toHaveLength(100);
+    expect(capped[0]?.sessionId).toBe("session_104");
+    expect(await getRun(kv, "broken")).toBeUndefined();
+  });
+});
+
+describe("createGitInspector", () => {
+  it("reads repo root, HEAD commit, remote containment, and dirty state", async () => {
+    const inspect = createGitInspector(async (args) => {
+      const cmd = args.join(" ");
+      if (cmd === "rev-parse --show-toplevel") {
+        return { stdout: "/work/repo\n", stderr: "", exitCode: 0 };
+      }
+      if (cmd === "rev-parse HEAD") {
+        return { stdout: "1111222233334444\n", stderr: "", exitCode: 0 };
+      }
+      if (cmd === "branch -r --contains 1111222233334444") {
+        return { stdout: "  origin/main\n", stderr: "", exitCode: 0 };
+      }
+      if (cmd === "status --porcelain") {
+        return { stdout: " M README.md\n", stderr: "", exitCode: 0 };
+      }
+      return { stdout: "", stderr: `unexpected ${cmd}`, exitCode: 1 };
+    });
+
+    await expect(inspect("/work/repo/sub")).resolves.toEqual({
+      repoRoot: "/work/repo",
+      commit: "1111222233334444",
+      pushedToRemote: true,
+      dirty: true,
+    });
+  });
+
+  it("reports pushedToRemote false when commit is not on any remote branch", async () => {
+    const inspect = createGitInspector(async (args) => {
+      const cmd = args.join(" ");
+      if (cmd === "rev-parse --show-toplevel") return { stdout: "/repo\n", stderr: "", exitCode: 0 };
+      if (cmd === "rev-parse HEAD") return { stdout: "deadbeef\n", stderr: "", exitCode: 0 };
+      if (cmd === "branch -r --contains deadbeef") return { stdout: "\n", stderr: "", exitCode: 0 };
+      if (cmd === "status --porcelain") return { stdout: "", stderr: "", exitCode: 0 };
+      return { stdout: "", stderr: "fail", exitCode: 1 };
+    });
+
+    const state = await inspect("/repo");
+    expect(state.pushedToRemote).toBe(false);
+    expect(state.dirty).toBe(false);
+  });
+});
