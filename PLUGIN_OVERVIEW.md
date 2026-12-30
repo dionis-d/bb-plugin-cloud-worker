@@ -1,21 +1,12 @@
-Keep a todo list beside the work it belongs to, in the sidebar and in
-your agent threads.
+Run heavy checks and isolated implementation work in Anthropic's Claude Cloud from any BB thread while keeping local settings, safety rules, and run history in one place.
 
 ## What you get
 
-- An **Example todos** page in the left sidebar that adds, completes, and
-  removes todos.
-- A `bb cloud-worker` command that does the same from a terminal.
-- Live updates, so a change made in one place reaches every open page at once.
-
-## How it works
-
-The todos live in this plugin's own storage on the BB server, one list per
-installation. Nothing leaves the machine, and the plugin needs no account, API
-key, or external service.
+- **Configurable task tiers.** Set default Claude models and reasoning effort for `standard` and `heavy` tiers, plus the relay child model, polling interval, timeout, and extra coordinator rules in **Settings -> Installed plugins -> Cloud Worker** or with `bb plugin config`.
+- **Direct launch and relay spawning.** Run `bb cloud-worker start` from Claude Code threads to open a cloud session directly in a temporary BB terminal, or run `bb cloud-worker spawn` from any provider (including Antigravity and Qwen) to launch a visible Claude Code relay child that polls `mcp__claude-code-remote__list_events` and returns the final answer.
+- **Built-in safety rules.** Every task automatically prepends coordinator rules that restrict pushing to the named feature branch (or enforce read-only mode), forbid pushes to `main` or `master`, forbid pull request and release actions, and stop instead of answering folder trust prompts.
+- **Run history.** Every started cloud session is stored under its own key in plugin storage and listed newest first with `bb cloud-worker list`.
 
 ## For agents
 
-The bundled skill tells an agent to read the list with `bb cloud-worker list`, add
-one todo at a time with `bb cloud-worker add`, and close finished work with
-`bb cloud-worker done`.
+The bundled `cloud-worker` skill documents when to offload work to the cloud, how to choose `--tier standard` versus `--tier heavy`, how to use `bb cloud-worker spawn` and `bb cloud-worker start`, and how to verify pushed branches locally before opening a pull request.
