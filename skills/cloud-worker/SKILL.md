@@ -13,8 +13,8 @@ Use the cloud when the user asks for it, or for heavy self-contained work while 
 
 Pick a backend with `--backend <claude|codex>` (or set `defaultBackend` in Settings).
 
-- **Codex Cloud (`codex-cloud` provider / `--backend codex`)** uses the user's ChatGPT Codex quota, so it stays available even when Claude is rate-limited. The `codex-cloud` provider is listed on hosts where `codex` is installed (`visibility: "installed"`), updates its model catalog dynamically from Settings (`codexStandardModel`, `codexStandardEffort`, `codexHeavyModel`, including custom model slugs), classifies rate-limit/auth/overload/connection/context-window errors automatically for BB's `provider-retry` plugin and UI, and runs `codex exec --cloud --json` on turn 1 and `codex exec resume --cloud --json` on follow-up turns directly inside BB (no relay child needed).
-- **Claude Cloud (`--backend claude`)** counts against the user's Claude plan limits and starts asynchronously. A Claude Code thread or relay child polls `mcp__claude-code-remote__list_events` on a stepped schedule (`60s` -> `90s` -> `120s` at the default `90s` setting) until `[turn ended ...]`.
+- **Codex Cloud (`codex-cloud` provider / `--backend codex`)** uses the user's ChatGPT Codex quota, so it stays available even when Claude is rate-limited. The `codex-cloud` provider is listed on hosts where `codex` is installed (`visibility: "installed"`), updates its default model and effort dynamically from Settings (`codexModel`, `codexEffort`, including custom model slugs), classifies rate-limit, auth, overload, connection, and context-window errors automatically for BB retries and sign-in prompts, and runs `codex exec --cloud --json` on turn 1 and `codex exec resume --cloud --json` on follow-up turns directly inside BB (no relay child needed).
+- **Claude Cloud (`--backend claude`)** counts against the user's Claude plan limits and starts asynchronously. A Claude Code relay child (`claude-haiku-5-5`, medium effort) polls `mcp__claude-code-remote__list_events` on a stepped schedule (`60s`, `90s`, then `120s`) until `[turn ended ...]`.
 
 Keep the work local when any of these apply.
 
@@ -32,19 +32,14 @@ Keep the work local when any of these apply.
 - No working `gh pr` or `gh issue` commands. Git hooks are not installed unless the task installs them.
 - No pre-installed dependencies. If a repository hook blocks Git commands until dependencies are installed, make dependency installation the first step of the task.
 
-## Configuration, readiness, and tiers
+## Configuration, readiness, and model overrides
 
-Defaults live in **Settings -> Installed plugins -> Cloud Worker** (with Claude settings labeled `Claude standard model`, `Claude heavy model`, `Claude relay child model`, `Claude poll interval (seconds)`, etc.) or via `bb plugin config cloud-worker`.
+Defaults live in **Settings > Installed plugins > Cloud Worker** or via `bb plugin config cloud-worker` (`defaultBackend`, `claudeModel`, `claudeEffort`, `codexModel`, `codexEffort`, `codexEnvId`, `timeoutMinutes`, and `extraRules`).
 
 - Inspect active settings with `bb cloud-worker config [--json]`.
 - Run a single local readiness check across Claude CLI, Codex CLI (`--version` and `codex login status`), the `codex-cloud` provider, effective defaults, and host/global concurrency slots with `bb cloud-worker status [--json]`.
 
-Pick the task tier with `--tier`.
-
-- `--tier standard` for easy and medium work such as lint, typecheck, builds, test gates, docs, and straightforward fixes (Claude default `sonnet` / `medium`; Codex default `gpt-6.2-sol` / `medium`).
-- `--tier heavy` for complex debugging, multi-file refactors, architecture work, and concurrency or security fixes (Claude default `opus` / `high`; Codex default `gpt-6.3-astra` / `high`).
-
-Override a single CLI run with `--backend <claude|codex>`, `--model <model>`, `--effort <low|medium|high|xhigh|max>`, or `--env <envId>` (`--env` is supported only with `--backend codex`; for one-off `--env` overrides that differ from `codexEnvId`, use `bb cloud-worker start --backend codex --env <id>`).
+Use the configured defaults (`sonnet` / `medium` on Claude, `gpt-6.2-sol` / `medium` on Codex) for routine checks and straightforward fixes. Override a single run explicitly with `--model <model>` and `--effort <low|medium|high|xhigh|max>` when a task calls for a stronger model (for example `--model opus --effort high` on Claude or `--model gpt-6.3-astra --effort high` on Codex), or pass `--backend <claude|codex>` or `--env <envId>` (`--env` is supported only with `--backend codex`; for one-off `--env` overrides that differ from `codexEnvId`, use `bb cloud-worker start --backend codex --env <id>`).
 
 ## Procedure
 
@@ -53,13 +48,13 @@ Override a single CLI run with `--backend <claude|codex>`, `--model <model>`, `-
 3. Launch the session.
    - **Recommended for child threads (`bb cloud-worker spawn`)**: checks running-thread concurrency limits first (failing fast with `concurrency_limit_reached` instead of queuing a pending thread when the global or host limit is full), then spawns:
      - On `--backend codex`: a native `codex-cloud` child thread directly, with the safety-wrapped task document (`--branch` or `--read-only`) as its turn 1 prompt.
-     - On `--backend claude`: a visible `claude-code` relay child thread that runs `bb cloud-worker start --backend claude` and polls `mcp__claude-code-remote__list_events` on a stepped schedule (`60s`, `90s`, then `120s` at default `pollIntervalSeconds: 90`).
+     - On `--backend claude`: a visible `claude-code` relay child thread that runs `bb cloud-worker start --backend claude` and polls `mcp__claude-code-remote__list_events` on a stepped schedule (`60s`, `90s`, then `120s`).
 
      ```bash
-     bb cloud-worker spawn --backend <claude|codex> --task-file <file> --name <short-name> --tier <standard|heavy> --branch <feature-branch> --json
+     bb cloud-worker spawn --backend <claude|codex> --task-file <file> --name <short-name> --branch <feature-branch> --json
      ```
 
-     Use `--read-only` instead of `--branch` for check-only runs.
+     Use `--read-only` instead of `--branch` for check-only runs, and pass `--model` / `--effort` when overriding defaults.
    - **Direct native `codex-cloud` thread**: open a Codex Cloud thread in the BB UI provider picker, or spawn one directly via `bb thread spawn` when you manage the prompt yourself:
 
      ```bash
@@ -69,7 +64,7 @@ Override a single CLI run with `--backend <claude|codex>`, `--model <model>`, `-
    - **Scriptable CLI launch (`start`)**: run directly from the current thread without spawning a child thread (also supports one-off `--env <envId>` overrides on Codex Cloud).
 
      ```bash
-     bb cloud-worker start --backend <claude|codex> --task-file <file> --name <short-name> --tier <standard|heavy> --branch <feature-branch> --json
+     bb cloud-worker start --backend <claude|codex> --task-file <file> --name <short-name> --branch <feature-branch> --json
      ```
 
      Add `--dry-run` to preview the resolved task document and launch command or arguments before starting.

@@ -1,9 +1,6 @@
 export const CLOUD_BACKENDS = ["claude", "codex"] as const;
 export type CloudBackend = (typeof CLOUD_BACKENDS)[number];
 
-export const TASK_TIERS = ["standard", "heavy"] as const;
-export type TaskTier = (typeof TASK_TIERS)[number];
-
 export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type EffortLevel = (typeof EFFORT_LEVELS)[number];
 
@@ -13,43 +10,32 @@ export type TaskMode =
 
 export interface CloudWorkerSettings {
   defaultBackend: CloudBackend;
-  standardModel: string;
-  standardEffort: EffortLevel;
-  heavyModel: string;
-  heavyEffort: EffortLevel;
-  relayModel: string;
-  relayEffort: EffortLevel;
-  codexStandardModel: string;
-  codexStandardEffort: EffortLevel;
-  codexHeavyModel: string;
-  codexHeavyEffort: EffortLevel;
+  claudeModel: string;
+  claudeEffort: EffortLevel;
+  codexModel: string;
+  codexEffort: EffortLevel;
   codexEnvId: string;
-  pollIntervalSeconds: number;
   timeoutMinutes: number;
   extraRules: string;
 }
 
+export const DEFAULT_CLAUDE_RELAY_MODEL = "claude-haiku-5-5";
+export const DEFAULT_CLAUDE_RELAY_EFFORT: EffortLevel = "medium";
+export const DEFAULT_CLAUDE_POLL_INTERVAL_SECONDS = 90;
+
 export const DEFAULT_CLOUD_WORKER_SETTINGS: Readonly<CloudWorkerSettings> = {
   defaultBackend: "claude",
-  standardModel: "sonnet",
-  standardEffort: "medium",
-  heavyModel: "opus",
-  heavyEffort: "high",
-  relayModel: "claude-haiku-5-5",
-  relayEffort: "medium",
-  codexStandardModel: "gpt-6.2-sol",
-  codexStandardEffort: "medium",
-  codexHeavyModel: "gpt-6.3-astra",
-  codexHeavyEffort: "high",
+  claudeModel: "sonnet",
+  claudeEffort: "medium",
+  codexModel: "gpt-6.2-sol",
+  codexEffort: "medium",
   codexEnvId: "",
-  pollIntervalSeconds: 90,
   timeoutMinutes: 60,
   extraRules: "",
 };
 
 export interface ResolvedExecution {
   backend: CloudBackend;
-  tier: TaskTier;
   model: string;
   effort: EffortLevel;
   envId: string | null;
@@ -64,7 +50,6 @@ export interface CloudRun {
   repoPath: string;
   commit: string;
   branch: string | null;
-  tier: TaskTier;
   model: string;
   effort: EffortLevel;
   parentThreadId: string | null;
@@ -229,49 +214,34 @@ export function resolveExecution(
   settings: Pick<
     CloudWorkerSettings,
     | "defaultBackend"
-    | "standardModel"
-    | "standardEffort"
-    | "heavyModel"
-    | "heavyEffort"
-    | "codexStandardModel"
-    | "codexStandardEffort"
-    | "codexHeavyModel"
-    | "codexHeavyEffort"
+    | "claudeModel"
+    | "claudeEffort"
+    | "codexModel"
+    | "codexEffort"
     | "codexEnvId"
   >,
   overrides?: {
     backend?: CloudBackend;
-    tier?: TaskTier;
     model?: string;
     effort?: EffortLevel;
     envId?: string;
   },
 ): ResolvedExecution {
   const backend = validateBackend(overrides?.backend ?? settings.defaultBackend);
-  const tier: TaskTier = overrides?.tier ?? "standard";
 
   if (backend === "claude") {
     if (overrides?.envId !== undefined && overrides.envId.length > 0) {
       throw new Error("--env is only supported with --backend codex");
     }
-    const baseModel =
-      tier === "heavy" ? settings.heavyModel : settings.standardModel;
-    const baseEffort =
-      tier === "heavy" ? settings.heavyEffort : settings.standardEffort;
 
     return {
       backend,
-      tier,
-      model: validateModel(overrides?.model ?? baseModel),
-      effort: validateEffort(overrides?.effort ?? baseEffort),
+      model: validateModel(overrides?.model ?? settings.claudeModel),
+      effort: validateEffort(overrides?.effort ?? settings.claudeEffort),
       envId: null,
     };
   }
 
-  const baseModel =
-    tier === "heavy" ? settings.codexHeavyModel : settings.codexStandardModel;
-  const baseEffort =
-    tier === "heavy" ? settings.codexHeavyEffort : settings.codexStandardEffort;
   const validatedEnvId =
     overrides?.envId !== undefined
       ? validateEnvId(overrides.envId)
@@ -279,9 +249,8 @@ export function resolveExecution(
 
   return {
     backend,
-    tier,
-    model: validateModel(overrides?.model ?? baseModel),
-    effort: validateEffort(overrides?.effort ?? baseEffort),
+    model: validateModel(overrides?.model ?? settings.codexModel),
+    effort: validateEffort(overrides?.effort ?? settings.codexEffort),
     envId: validatedEnvId.length > 0 ? validatedEnvId : null,
   };
 }
@@ -646,10 +615,9 @@ export function buildRelayPrompt(input: {
   taskFile: string;
   name: string;
   mode: TaskMode;
-  tier: TaskTier;
   model: string;
   effort: EffortLevel;
-  pollIntervalSeconds: number;
+  pollIntervalSeconds?: number;
   timeoutMinutes: number;
 }): string {
   const repoDir = assertSafePath("repoDir", input.repoDir);
@@ -669,14 +637,15 @@ export function buildRelayPrompt(input: {
     `--task-file ${quoteCliArg(taskFile)}`,
     `--name ${name}`,
     modeFlag,
-    `--tier ${input.tier}`,
     `--model ${model}`,
     `--effort ${effort}`,
     `--cwd ${quoteCliArg(repoDir)}`,
     "--json",
   ].join(" ");
 
-  const [first, second, third] = buildPollSchedule(input.pollIntervalSeconds);
+  const [first, second, third] = buildPollSchedule(
+    input.pollIntervalSeconds ?? DEFAULT_CLAUDE_POLL_INTERVAL_SECONDS,
+  );
 
   return [
     "Start one Claude Cloud worker session and relay its final output back to the parent thread.",

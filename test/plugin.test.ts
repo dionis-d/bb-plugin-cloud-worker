@@ -95,28 +95,22 @@ describe("cloud-worker plugin", () => {
     expect(initial.exitCode).toBe(0);
     expect(JSON.parse(initial.stdout)).toEqual({
       defaultBackend: "claude",
-      standardModel: "sonnet",
-      standardEffort: "medium",
-      heavyModel: "opus",
-      heavyEffort: "high",
-      relayModel: "claude-haiku-5-5",
-      relayEffort: "medium",
-      codexStandardModel: "gpt-6.2-sol",
-      codexStandardEffort: "medium",
-      codexHeavyModel: "gpt-6.3-astra",
-      codexHeavyEffort: "high",
+      claudeModel: "sonnet",
+      claudeEffort: "medium",
+      codexModel: "gpt-6.2-sol",
+      codexEffort: "medium",
       codexEnvId: "",
-      pollIntervalSeconds: 90,
       timeoutMinutes: 60,
       extraRules: "",
     });
 
     await harness.behavior.setSettings({
       defaultBackend: "codex",
-      standardModel: "sonnet[1m]",
-      heavyEffort: "xhigh",
+      claudeModel: "sonnet[1m]",
+      claudeEffort: "xhigh",
+      codexModel: "gpt-6.3-astra",
+      codexEffort: "high",
       codexEnvId: "env_team-1",
-      pollIntervalSeconds: 45,
       extraRules: "- Run vitest before pushing.",
     });
 
@@ -124,24 +118,22 @@ describe("cloud-worker plugin", () => {
     expect(updated.exitCode).toBe(0);
     expect(JSON.parse(updated.stdout)).toMatchObject({
       defaultBackend: "codex",
-      standardModel: "sonnet[1m]",
-      heavyEffort: "xhigh",
+      claudeModel: "sonnet[1m]",
+      claudeEffort: "xhigh",
+      codexModel: "gpt-6.3-astra",
+      codexEffort: "high",
       codexEnvId: "env_team-1",
-      pollIntervalSeconds: 45,
       extraRules: "- Run vitest before pushing.",
     });
 
     await expect(
-      harness.behavior.setSettings({ standardModel: "bad model name" }),
+      harness.behavior.setSettings({ claudeModel: "bad model name" }),
     ).rejects.toThrow();
     await expect(
       harness.behavior.setSettings({ codexEnvId: "bad env id" }),
     ).rejects.toThrow();
     await expect(
       harness.behavior.setSettings({ defaultBackend: "invalid" }),
-    ).rejects.toThrow();
-    await expect(
-      harness.behavior.setSettings({ pollIntervalSeconds: 5 }),
     ).rejects.toThrow();
     await expect(
       harness.behavior.setSettings({ timeoutMinutes: 500 }),
@@ -192,8 +184,10 @@ describe("cloud-worker plugin", () => {
         "lint-gate",
         "--branch",
         "feat/lint-gate",
-        "--tier",
-        "heavy",
+        "--model",
+        "opus",
+        "--effort",
+        "high",
         "--dry-run",
         "--json",
       ],
@@ -207,7 +201,6 @@ describe("cloud-worker plugin", () => {
       cwd: "C:\\repos\\demo",
       commit: "a1b2c3d4e5f6",
       dirty: true,
-      tier: "heavy",
       model: "opus",
       effort: "high",
       branch: "feat/lint-gate",
@@ -353,7 +346,6 @@ describe("cloud-worker plugin", () => {
       repoPath: "/repos/demo",
       commit: "deadbeef01",
       branch: null,
-      tier: "standard",
       model: "sonnet",
       effort: "low",
       startedAt: "2026-12-30T22:00:00.000Z",
@@ -391,7 +383,6 @@ describe("cloud-worker plugin", () => {
           repoPath: "/repos/demo",
           commit: "deadbeef01",
           branch: null,
-          tier: "standard",
           model: "sonnet",
           effort: "low",
           parentThreadId: null,
@@ -512,9 +503,6 @@ describe("cloud-worker plugin", () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "cloud-worker",
       settings: {
-        relayModel: "claude-haiku-5-5",
-        relayEffort: "low",
-        pollIntervalSeconds: 60,
         timeoutMinutes: 45,
       },
       sdk: {
@@ -539,8 +527,10 @@ describe("cloud-worker plugin", () => {
         "heavy-audit",
         "--branch",
         "feat/audit",
-        "--tier",
-        "heavy",
+        "--model",
+        "opus",
+        "--effort",
+        "high",
         "--timeout",
         "30",
         "--dry-run",
@@ -553,11 +543,10 @@ describe("cloud-worker plugin", () => {
     const dryBody = JSON.parse(dryRes.stdout);
     expect(dryBody).toMatchObject({
       dryRun: true,
-      tier: "heavy",
       model: "opus",
       effort: "high",
       branch: "feat/audit",
-      pollIntervalSeconds: 60,
+      pollIntervalSeconds: 90,
       timeoutMinutes: 30,
     });
     expect(dryBody.spawn).toMatchObject({
@@ -565,7 +554,7 @@ describe("cloud-worker plugin", () => {
       environment: { type: "reuse", environmentId: "env_main" },
       providerId: "claude-code",
       model: "claude-haiku-5-5",
-      reasoningLevel: "low",
+      reasoningLevel: "medium",
       permissionMode: "auto",
       parentThreadId: "thr_coord",
       visibility: "visible",
@@ -582,8 +571,10 @@ describe("cloud-worker plugin", () => {
         "heavy-audit",
         "--branch",
         "feat/audit",
-        "--tier",
-        "heavy",
+        "--model",
+        "opus",
+        "--effort",
+        "high",
         "--timeout",
         "30",
         "--json",
@@ -598,13 +589,12 @@ describe("cloud-worker plugin", () => {
       providerId: "claude-code",
       parentThreadId: "thr_coord",
       title: "Cloud relay: heavy-audit",
-      tier: "heavy",
       model: "opus",
       effort: "high",
       relayModel: "claude-haiku-5-5",
-      relayEffort: "low",
+      relayEffort: "medium",
       branch: "feat/audit",
-      pollIntervalSeconds: 60,
+      pollIntervalSeconds: 90,
       timeoutMinutes: 30,
     });
 
@@ -615,7 +605,7 @@ describe("cloud-worker plugin", () => {
       environment: { type: "reuse", environmentId: "env_main" },
       providerId: "claude-code",
       model: "claude-haiku-5-5",
-      reasoningLevel: "low",
+      reasoningLevel: "medium",
       permissionMode: "auto",
       parentThreadId: "thr_coord",
       visibility: "visible",
@@ -990,8 +980,10 @@ describe("cloud-worker plugin", () => {
         "codex-dry",
         "--branch",
         "feat/codex-check",
-        "--tier",
-        "heavy",
+        "--model",
+        "gpt-6.3-astra",
+        "--effort",
+        "high",
         "--dry-run",
         "--json",
       ],
@@ -1005,7 +997,6 @@ describe("cloud-worker plugin", () => {
       cwd: "/repos/demo",
       commit: "fedcba987654",
       dirty: true,
-      tier: "heavy",
       model: "gpt-6.3-astra",
       effort: "high",
       envId: "env_from_settings",
@@ -1058,7 +1049,6 @@ describe("cloud-worker plugin", () => {
       repoPath: "/repos/demo",
       commit: "fedcba987654",
       branch: "feat/codex-check",
-      tier: "standard",
       model: "gpt-6.2-sol",
       effort: "medium",
       parentThreadId: "thr_coord",
@@ -1223,7 +1213,6 @@ describe("cloud-worker plugin", () => {
       experimental_bridgeOptions: {
         defaultModel: "gpt-6.2-sol",
         defaultEffort: "medium",
-        extraModels: ["gpt-6.3-astra"],
       },
       maintenance: { health: true, usage: false, installation: false },
       capabilities: {
@@ -1387,8 +1376,10 @@ describe("cloud-worker plugin", () => {
         "codex-gate",
         "--branch",
         "feat/codex-native",
-        "--tier",
-        "heavy",
+        "--model",
+        "gpt-6.3-astra",
+        "--effort",
+        "high",
         "--json",
       ],
       { cwd: "/repos/proj", threadId: "thr_coord" },
@@ -1402,7 +1393,6 @@ describe("cloud-worker plugin", () => {
       title: "Codex Cloud: codex-gate",
       backend: "codex",
       envId: "env_configured",
-      tier: "heavy",
       model: "gpt-6.3-astra",
       effort: "high",
       branch: "feat/codex-native",
@@ -1826,16 +1816,15 @@ describe("cloud-worker plugin", () => {
     await harness.lifecycle.dispose();
   });
 
-  it("re-registers codex-cloud on settings.onChange with dynamic default model, effort, and custom slug", async () => {
+  it("re-registers codex-cloud on settings.onChange with dynamic default model and effort", async () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "cloud-worker",
     });
     await createPlugin()(bb);
 
     await harness.behavior.setSettings({
-      codexStandardModel: "gpt-6.4-custom",
-      codexStandardEffort: "xhigh",
-      codexHeavyModel: "gpt-6.5-heavy",
+      codexModel: "gpt-6.4-custom",
+      codexEffort: "xhigh",
     });
 
     expect(harness.inspection.registrations.providerRegistrations).toHaveLength(
@@ -1846,7 +1835,6 @@ describe("cloud-worker plugin", () => {
     expect(updated.experimental_bridgeOptions).toEqual({
       defaultModel: "gpt-6.4-custom",
       defaultEffort: "xhigh",
-      extraModels: ["gpt-6.5-heavy"],
     });
     expect(
       updated.models.fallback?.filter((m) => m.isDefault).map((m) => ({
@@ -1859,7 +1847,6 @@ describe("cloud-worker plugin", () => {
         defaultReasoningEffort: "xhigh",
       },
     ]);
-    expect(updated.models.fallback?.map((m) => m.id)).toContain("gpt-6.5-heavy");
 
     await harness.lifecycle.dispose();
   });
@@ -1947,10 +1934,8 @@ describe("cloud-worker plugin", () => {
       settings: {
         defaultBackend: "codex",
         codexEnvId: "env_prod",
-        claudeStandard: { model: "sonnet", effort: "medium" },
-        claudeHeavy: { model: "opus", effort: "high" },
-        codexStandard: { model: "gpt-6.2-sol", effort: "medium" },
-        codexHeavy: { model: "gpt-6.3-astra", effort: "high" },
+        claude: { model: "sonnet", effort: "medium" },
+        codex: { model: "gpt-6.2-sol", effort: "medium" },
       },
       codexCloudProvider: {
         id: "codex-cloud",

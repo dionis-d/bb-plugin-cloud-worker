@@ -10,9 +10,11 @@ import {
 import { z } from "zod";
 import {
   CLOUD_BACKENDS,
+  DEFAULT_CLAUDE_POLL_INTERVAL_SECONDS,
+  DEFAULT_CLAUDE_RELAY_EFFORT,
+  DEFAULT_CLAUDE_RELAY_MODEL,
   DEFAULT_CLOUD_WORKER_SETTINGS,
   EFFORT_LEVELS,
-  TASK_TIERS,
   buildCloudCommand,
   buildCodexExecArgs,
   buildCodexResumeArgs,
@@ -36,7 +38,6 @@ import {
   type EffortLevel,
   type ParsedCodexOutput,
   type TaskMode,
-  type TaskTier,
 } from "./src/cloud.ts";
 import {
   defaultCodexRunner,
@@ -338,10 +339,8 @@ interface CloudWorkerStatusPayload {
   settings: {
     defaultBackend: CloudBackend;
     codexEnvId: string;
-    claudeStandard: { model: string; effort: EffortLevel };
-    claudeHeavy: { model: string; effort: EffortLevel };
-    codexStandard: { model: string; effort: EffortLevel };
-    codexHeavy: { model: string; effort: EffortLevel };
+    claude: { model: string; effort: EffortLevel };
+    codex: { model: string; effort: EffortLevel };
   };
   codexCloudProvider: {
     id: "codex-cloud";
@@ -365,7 +364,6 @@ type ListedCloudRun =
       repoPath: string;
       commit: null;
       branch: string | null;
-      tier: null;
       model: null;
       effort: null;
       parentThreadId: string | null;
@@ -459,8 +457,8 @@ function formatStatusText(status: CloudWorkerStatusPayload): string {
 
   return [
     `Default backend: ${settings.defaultBackend}`,
-    `Claude defaults: standard=${settings.claudeStandard.model}/${settings.claudeStandard.effort}, heavy=${settings.claudeHeavy.model}/${settings.claudeHeavy.effort}`,
-    `Codex defaults: standard=${settings.codexStandard.model}/${settings.codexStandard.effort}, heavy=${settings.codexHeavy.model}/${settings.codexHeavy.effort}, env=${settings.codexEnvId || "(none)"}`,
+    `Claude default: ${settings.claude.model} / ${settings.claude.effort}`,
+    `Codex default: ${settings.codex.model} / ${settings.codex.effort}, env=${settings.codexEnvId || "(none)"}`,
     `Provider: ${codexCloudProvider.id} (visibility: ${codexCloudProvider.visibility})`,
     `Claude CLI: ${claudeLine}`,
     `Codex CLI: ${codexParts.join(" ")}`,
@@ -471,18 +469,11 @@ function formatStatusText(status: CloudWorkerStatusPayload): string {
 function formatConfigText(config: CloudWorkerSettings): string {
   return [
     `defaultBackend: ${config.defaultBackend}`,
-    `standardModel: ${config.standardModel}`,
-    `standardEffort: ${config.standardEffort}`,
-    `heavyModel: ${config.heavyModel}`,
-    `heavyEffort: ${config.heavyEffort}`,
-    `relayModel: ${config.relayModel}`,
-    `relayEffort: ${config.relayEffort}`,
-    `codexStandardModel: ${config.codexStandardModel}`,
-    `codexStandardEffort: ${config.codexStandardEffort}`,
-    `codexHeavyModel: ${config.codexHeavyModel}`,
-    `codexHeavyEffort: ${config.codexHeavyEffort}`,
+    `claudeModel: ${config.claudeModel}`,
+    `claudeEffort: ${config.claudeEffort}`,
+    `codexModel: ${config.codexModel}`,
+    `codexEffort: ${config.codexEffort}`,
     `codexEnvId: ${config.codexEnvId || "(none)"}`,
-    `pollIntervalSeconds: ${config.pollIntervalSeconds}`,
     `timeoutMinutes: ${config.timeoutMinutes}`,
     `extraRules: ${config.extraRules ? JSON.stringify(config.extraRules) : "(none)"}`,
   ].join("\n");
@@ -503,7 +494,7 @@ function formatRunsText(runs: ListedCloudRun[]): string {
         (part): part is string => Boolean(part),
       );
       const suffix = extras.length > 0 ? `  ${extras.join("  ")}` : "";
-      return `${run.startedAt}  ${run.backend}  ${run.sessionId}  ${run.name}  ${run.tier}/${run.model}/${run.effort}  ${target}${suffix}`;
+      return `${run.startedAt}  ${run.backend}  ${run.sessionId}  ${run.name}  ${run.model}/${run.effort}  ${target}${suffix}`;
     })
     .join("\n");
 }
@@ -531,89 +522,39 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
         default: DEFAULT_CLOUD_WORKER_SETTINGS.defaultBackend,
         experimental_schema: backendSettingSchema,
       },
-      standardModel: {
+      claudeModel: {
         type: "string",
-        label: "Claude standard model",
+        label: "Claude default model",
         description:
-          "Default Claude model for standard tasks (lint, tests, builds, straightforward fixes).",
-        default: DEFAULT_CLOUD_WORKER_SETTINGS.standardModel,
+          "Default Claude Cloud model (override per run with --model, such as `opus`).",
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.claudeModel,
         experimental_schema: modelSettingSchema,
       },
-      standardEffort: {
+      claudeEffort: {
         type: "select",
-        label: "Claude standard effort",
-        description: "Default reasoning effort for standard Claude tasks.",
+        label: "Claude default effort",
+        description: "Default reasoning effort for Claude Cloud runs.",
         options: [...EFFORT_LEVELS],
         experimental_optionLabels: EFFORT_OPTION_LABELS,
-        default: DEFAULT_CLOUD_WORKER_SETTINGS.standardEffort,
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.claudeEffort,
         experimental_schema: effortSettingSchema,
       },
-      heavyModel: {
+      codexModel: {
         type: "string",
-        label: "Claude heavy model",
+        label: "Codex default model",
         description:
-          "Default Claude model for heavy tasks (complex debugging, multi-file refactors, architecture).",
-        default: DEFAULT_CLOUD_WORKER_SETTINGS.heavyModel,
+          "Default Codex Cloud model for CLI runs and the native `codex-cloud` provider picker.",
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexModel,
         experimental_schema: modelSettingSchema,
       },
-      heavyEffort: {
+      codexEffort: {
         type: "select",
-        label: "Claude heavy effort",
-        description: "Default reasoning effort for heavy Claude tasks.",
-        options: [...EFFORT_LEVELS],
-        experimental_optionLabels: EFFORT_OPTION_LABELS,
-        default: DEFAULT_CLOUD_WORKER_SETTINGS.heavyEffort,
-        experimental_schema: effortSettingSchema,
-      },
-      relayModel: {
-        type: "string",
-        label: "Claude relay child model",
+        label: "Codex default effort",
         description:
-          "Claude Code model for Claude Cloud relay child threads started by `bb cloud-worker spawn`.",
-        default: DEFAULT_CLOUD_WORKER_SETTINGS.relayModel,
-        experimental_schema: modelSettingSchema,
-      },
-      relayEffort: {
-        type: "select",
-        label: "Claude relay child effort",
-        description: "Reasoning effort for Claude Cloud relay child threads.",
+          "Default reasoning effort for Codex Cloud runs and the native `codex-cloud` provider picker.",
         options: [...EFFORT_LEVELS],
         experimental_optionLabels: EFFORT_OPTION_LABELS,
-        default: DEFAULT_CLOUD_WORKER_SETTINGS.relayEffort,
-        experimental_schema: effortSettingSchema,
-      },
-      codexStandardModel: {
-        type: "string",
-        label: "Codex standard model",
-        description:
-          "Default Codex Cloud model for standard tasks (lint, tests, builds, straightforward fixes).",
-        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexStandardModel,
-        experimental_schema: modelSettingSchema,
-      },
-      codexStandardEffort: {
-        type: "select",
-        label: "Codex standard effort",
-        description: "Default reasoning effort for standard Codex Cloud tasks.",
-        options: [...EFFORT_LEVELS],
-        experimental_optionLabels: EFFORT_OPTION_LABELS,
-        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexStandardEffort,
-        experimental_schema: effortSettingSchema,
-      },
-      codexHeavyModel: {
-        type: "string",
-        label: "Codex heavy model",
-        description:
-          "Default Codex Cloud model for heavy tasks (complex debugging, multi-file refactors, architecture).",
-        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexHeavyModel,
-        experimental_schema: modelSettingSchema,
-      },
-      codexHeavyEffort: {
-        type: "select",
-        label: "Codex heavy effort",
-        description: "Default reasoning effort for heavy Codex Cloud tasks.",
-        options: [...EFFORT_LEVELS],
-        experimental_optionLabels: EFFORT_OPTION_LABELS,
-        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexHeavyEffort,
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexEffort,
         experimental_schema: effortSettingSchema,
       },
       codexEnvId: {
@@ -624,23 +565,11 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
         default: DEFAULT_CLOUD_WORKER_SETTINGS.codexEnvId,
         experimental_schema: envIdSettingSchema,
       },
-      pollIntervalSeconds: {
-        type: "number",
-        label: "Claude poll interval (seconds)",
-        description:
-          "Base interval in seconds for stepped Claude relay polling (15 to 600; default 90 polls at 60s, 90s, then 120s).",
-        default: DEFAULT_CLOUD_WORKER_SETTINGS.pollIntervalSeconds,
-        experimental_schema: z
-          .number()
-          .int("Poll interval must be a whole number of seconds")
-          .min(15, "Poll interval must be at least 15 seconds")
-          .max(600, "Poll interval must be at most 600 seconds"),
-      },
       timeoutMinutes: {
         type: "number",
         label: "Timeout (minutes)",
         description:
-          "Maximum minutes a relay child or Codex Cloud run waits before stopping (1 to 360).",
+          "Maximum minutes a Claude relay or Codex Cloud run waits before stopping (1 to 360).",
         default: DEFAULT_CLOUD_WORKER_SETTINGS.timeoutMinutes,
         experimental_schema: z
           .number()
@@ -665,46 +594,27 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       const raw = await settings.get();
       return {
         defaultBackend: validateBackend(raw.defaultBackend),
-        standardModel: raw.standardModel,
-        standardEffort: validateEffort(raw.standardEffort),
-        heavyModel: raw.heavyModel,
-        heavyEffort: validateEffort(raw.heavyEffort),
-        relayModel: raw.relayModel,
-        relayEffort: validateEffort(raw.relayEffort),
-        codexStandardModel: raw.codexStandardModel,
-        codexStandardEffort: validateEffort(raw.codexStandardEffort),
-        codexHeavyModel: raw.codexHeavyModel,
-        codexHeavyEffort: validateEffort(raw.codexHeavyEffort),
+        claudeModel: raw.claudeModel,
+        claudeEffort: validateEffort(raw.claudeEffort),
+        codexModel: raw.codexModel,
+        codexEffort: validateEffort(raw.codexEffort),
         codexEnvId: validateEnvId(raw.codexEnvId),
-        pollIntervalSeconds: raw.pollIntervalSeconds,
         timeoutMinutes: raw.timeoutMinutes,
         extraRules: raw.extraRules,
       };
     }
 
     function buildCodexCatalogOptions(
-      current: Pick<
-        CloudWorkerSettings,
-        "codexStandardModel" | "codexStandardEffort" | "codexHeavyModel"
-      >,
+      current: Pick<CloudWorkerSettings, "codexModel" | "codexEffort">,
     ) {
-      const extraModels =
-        current.codexHeavyModel &&
-        current.codexHeavyModel !== current.codexStandardModel
-          ? [current.codexHeavyModel]
-          : [];
       return {
-        defaultModel: current.codexStandardModel,
-        defaultEffort: current.codexStandardEffort,
-        extraModels,
+        defaultModel: current.codexModel,
+        defaultEffort: current.codexEffort,
       };
     }
 
     function registerCodexCloudProvider(
-      current: Pick<
-        CloudWorkerSettings,
-        "codexStandardModel" | "codexStandardEffort" | "codexHeavyModel"
-      >,
+      current: Pick<CloudWorkerSettings, "codexModel" | "codexEffort">,
     ) {
       const catalogOptions = buildCodexCatalogOptions(current);
       return bb.providers.register({
@@ -722,7 +632,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
         experimental_bridgeOptions: {
           defaultModel: catalogOptions.defaultModel,
           defaultEffort: catalogOptions.defaultEffort,
-          extraModels: catalogOptions.extraModels,
         },
         maintenance: {
           health: true,
@@ -767,22 +676,20 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
     let codexCloudRegistration = registerCodexCloudProvider(initialSettings);
     settings.onChange((next, prev) => {
       if (
-        next.codexStandardModel === prev.codexStandardModel &&
-        next.codexStandardEffort === prev.codexStandardEffort &&
-        next.codexHeavyModel === prev.codexHeavyModel
+        next.codexModel === prev.codexModel &&
+        next.codexEffort === prev.codexEffort
       ) {
         return;
       }
       const nextEffort = (EFFORT_LEVELS as readonly string[]).includes(
-        next.codexStandardEffort,
+        next.codexEffort,
       )
-        ? (next.codexStandardEffort as EffortLevel)
-        : DEFAULT_CLOUD_WORKER_SETTINGS.codexStandardEffort;
+        ? (next.codexEffort as EffortLevel)
+        : DEFAULT_CLOUD_WORKER_SETTINGS.codexEffort;
       codexCloudRegistration.dispose();
       codexCloudRegistration = registerCodexCloudProvider({
-        codexStandardModel: next.codexStandardModel,
-        codexStandardEffort: nextEffort,
-        codexHeavyModel: next.codexHeavyModel,
+        codexModel: next.codexModel,
+        codexEffort: nextEffort,
       });
     });
 
@@ -855,21 +762,13 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 settings: {
                   defaultBackend: currentSettings.defaultBackend,
                   codexEnvId: currentSettings.codexEnvId,
-                  claudeStandard: {
-                    model: currentSettings.standardModel,
-                    effort: currentSettings.standardEffort,
+                  claude: {
+                    model: currentSettings.claudeModel,
+                    effort: currentSettings.claudeEffort,
                   },
-                  claudeHeavy: {
-                    model: currentSettings.heavyModel,
-                    effort: currentSettings.heavyEffort,
-                  },
-                  codexStandard: {
-                    model: currentSettings.codexStandardModel,
-                    effort: currentSettings.codexStandardEffort,
-                  },
-                  codexHeavy: {
-                    model: currentSettings.codexHeavyModel,
-                    effort: currentSettings.codexHeavyEffort,
+                  codex: {
+                    model: currentSettings.codexModel,
+                    effort: currentSettings.codexEffort,
                   },
                 },
                 codexCloudProvider: {
@@ -922,20 +821,15 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 description:
                   "Codex Cloud environment ID (supported only with --backend codex).",
               },
-              tier: {
-                type: "enum",
-                values: TASK_TIERS,
-                default: "standard",
-                description: "Task tier selecting default model and effort.",
-              },
               model: {
                 type: "string",
-                description: "Override the tier default model.",
+                description: "Override the default model for the selected backend.",
               },
               effort: {
                 type: "enum",
                 values: EFFORT_LEVELS,
-                description: "Override the tier default reasoning effort.",
+                description:
+                  "Override the default reasoning effort for the selected backend.",
               },
               cwd: {
                 type: "string",
@@ -969,7 +863,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 name = validateSessionName(options.name);
                 resolved = resolveExecution(currentSettings, {
                   backend: options.backend as CloudBackend | undefined,
-                  tier: options.tier as TaskTier,
                   model: options.model,
                   effort: options.effort as EffortLevel | undefined,
                   envId: options.env,
@@ -1043,7 +936,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                     cwd: repoPath,
                     commit: gitState.commit,
                     dirty: gitState.dirty,
-                    tier: resolved.tier,
                     model: resolved.model,
                     effort: resolved.effort,
                     envId: resolved.envId,
@@ -1053,7 +945,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                   };
                   const stdout = options.json
                     ? `${JSON.stringify(payload, null, 2)}\n`
-                    : `Dry run (codex ${resolved.tier}: ${resolved.model} / ${resolved.effort})\nArgs: codex ${args.join(" ")}\n`;
+                    : `Dry run (codex: ${resolved.model} / ${resolved.effort})\nArgs: codex ${args.join(" ")}\n`;
                   return { exitCode: 0, stdout };
                 }
 
@@ -1085,7 +977,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                   repoPath,
                   commit: gitState.commit,
                   branch: mode.kind === "branch" ? mode.branch : null,
-                  tier: resolved.tier,
                   model: resolved.model,
                   effort: resolved.effort,
                   parentThreadId,
@@ -1101,7 +992,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                   turnCompleted: parsed.turnCompleted,
                   uncommittedChangesNotSent: gitState.dirty,
                 };
-                const header = `Completed Codex Cloud run ${run.sessionId} (${run.tier}: ${run.model} / ${run.effort})`;
+                const header = `Completed Codex Cloud run ${run.sessionId} (${run.model} / ${run.effort})`;
                 const stdout = options.json
                   ? `${JSON.stringify(resultPayload, null, 2)}\n`
                   : parsed.finalMessage
@@ -1136,7 +1027,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                   cwd: repoPath,
                   commit: gitState.commit,
                   dirty: gitState.dirty,
-                  tier: resolved.tier,
                   model: resolved.model,
                   effort: resolved.effort,
                   envId: null,
@@ -1146,7 +1036,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 };
                 const stdout = options.json
                   ? `${JSON.stringify(payload, null, 2)}\n`
-                  : `Dry run (${resolved.tier}: ${resolved.model} / ${resolved.effort})\nCommand: ${command}\n`;
+                  : `Dry run (${resolved.model} / ${resolved.effort})\nCommand: ${command}\n`;
                 return { exitCode: 0, stdout };
               }
 
@@ -1285,7 +1175,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 repoPath,
                 commit: gitState.commit,
                 branch: mode.kind === "branch" ? mode.branch : null,
-                tier: resolved.tier,
                 model: resolved.model,
                 effort: resolved.effort,
                 parentThreadId,
@@ -1302,7 +1191,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
               };
               const stdout = options.json
                 ? `${JSON.stringify(resultPayload, null, 2)}\n`
-                : `Started cloud session ${run.sessionId} (${run.tier}: ${run.model} / ${run.effort})\n${run.url}\n`;
+                : `Started cloud session ${run.sessionId} (${run.model} / ${run.effort})\n${run.url}\n`;
               return { exitCode: 0, stdout };
             },
           }),
@@ -1342,20 +1231,15 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 description:
                   "Codex Cloud environment ID (must match configured codexEnvId for native spawn; use `start --backend codex --env` for one-off overrides).",
               },
-              tier: {
-                type: "enum",
-                values: TASK_TIERS,
-                default: "standard",
-                description: "Task tier selecting default model and effort.",
-              },
               model: {
                 type: "string",
-                description: "Override the tier default model.",
+                description: "Override the default model for the selected backend.",
               },
               effort: {
                 type: "enum",
                 values: EFFORT_LEVELS,
-                description: "Override the tier default reasoning effort.",
+                description:
+                  "Override the default reasoning effort for the selected backend.",
               },
               cwd: {
                 type: "string",
@@ -1400,7 +1284,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 name = validateSessionName(options.name);
                 resolved = resolveExecution(currentSettings, {
                   backend: options.backend as CloudBackend | undefined,
-                  tier: options.tier as TaskTier,
                   model: options.model,
                   effort: options.effort as EffortLevel | undefined,
                   envId: options.env,
@@ -1557,7 +1440,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                     backend: "codex" as const,
                     providerId: "codex-cloud" as const,
                     envId: resolved.envId,
-                    tier: resolved.tier,
                     model: resolved.model,
                     effort: resolved.effort,
                     branch: mode.kind === "branch" ? mode.branch : null,
@@ -1582,7 +1464,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                   title,
                   backend: "codex" as const,
                   envId: resolved.envId,
-                  tier: resolved.tier,
                   model: resolved.model,
                   effort: resolved.effort,
                   branch: mode.kind === "branch" ? mode.branch : null,
@@ -1594,15 +1475,9 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 return { exitCode: 0, stdout };
               }
 
-              let relayModel: string;
-              let relayEffort: EffortLevel;
-              try {
-                relayModel = validateModel(currentSettings.relayModel);
-                relayEffort = validateEffort(currentSettings.relayEffort);
-              } catch (error) {
-                throw toInvalidValueError(error);
-              }
-
+              const relayModel = DEFAULT_CLAUDE_RELAY_MODEL;
+              const relayEffort = DEFAULT_CLAUDE_RELAY_EFFORT;
+              const pollIntervalSeconds = DEFAULT_CLAUDE_POLL_INTERVAL_SECONDS;
               const timeoutMinutes =
                 options.timeout ?? currentSettings.timeoutMinutes;
               const prompt = buildRelayPrompt({
@@ -1610,10 +1485,9 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 taskFile: resolvedTaskFile,
                 name,
                 mode,
-                tier: resolved.tier,
                 model: resolved.model,
                 effort: resolved.effort,
-                pollIntervalSeconds: currentSettings.pollIntervalSeconds,
+                pollIntervalSeconds,
                 timeoutMinutes,
               });
 
@@ -1637,13 +1511,12 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                   backend: "claude" as const,
                   providerId: "claude-code" as const,
                   envId: null,
-                  tier: resolved.tier,
                   model: resolved.model,
                   effort: resolved.effort,
                   relayModel,
                   relayEffort,
                   branch: mode.kind === "branch" ? mode.branch : null,
-                  pollIntervalSeconds: currentSettings.pollIntervalSeconds,
+                  pollIntervalSeconds,
                   timeoutMinutes,
                   spawn: spawnArgs,
                 };
@@ -1666,13 +1539,12 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 title,
                 backend: "claude" as const,
                 envId: null,
-                tier: resolved.tier,
                 model: resolved.model,
                 effort: resolved.effort,
                 relayModel,
                 relayEffort,
                 branch: mode.kind === "branch" ? mode.branch : null,
-                pollIntervalSeconds: currentSettings.pollIntervalSeconds,
+                pollIntervalSeconds,
                 timeoutMinutes,
               };
               const stdout = options.json
@@ -1898,7 +1770,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                         repoPath: thread.environmentPath ?? "",
                         commit: null,
                         branch: thread.environmentBranchName ?? null,
-                        tier: null,
                         model: null,
                         effort: null,
                         parentThreadId: thread.parentThreadId,

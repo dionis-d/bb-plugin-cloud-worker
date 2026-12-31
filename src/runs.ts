@@ -2,7 +2,6 @@ import { z } from "zod";
 import {
   CLOUD_BACKENDS,
   EFFORT_LEVELS,
-  TASK_TIERS,
   type CloudBackend,
   type CloudRun,
 } from "./cloud.ts";
@@ -26,7 +25,6 @@ export const cloudRunSchema = z.object({
   repoPath: z.string().min(1),
   commit: z.string().min(1),
   branch: z.string().nullable(),
-  tier: z.enum(TASK_TIERS),
   model: z.string().min(1),
   effort: z.enum(EFFORT_LEVELS),
   parentThreadId: z.string().nullable(),

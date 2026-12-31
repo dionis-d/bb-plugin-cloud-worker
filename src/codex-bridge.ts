@@ -551,11 +551,11 @@ export function createCodexCloudBridge(
         try {
           model = validateModel(
             parsed.data.options.model ??
-              DEFAULT_CLOUD_WORKER_SETTINGS.codexStandardModel,
+              DEFAULT_CLOUD_WORKER_SETTINGS.codexModel,
           );
           effort = validateEffort(
             parsed.data.options.reasoningLevel ??
-              DEFAULT_CLOUD_WORKER_SETTINGS.codexStandardEffort,
+              DEFAULT_CLOUD_WORKER_SETTINGS.codexEffort,
           );
           const rawEnvId = providerOptions?.codexEnvId;
           if (rawEnvId !== undefined && rawEnvId !== null) {

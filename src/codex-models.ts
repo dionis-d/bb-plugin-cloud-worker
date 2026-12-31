@@ -104,7 +104,7 @@ function resolveCatalogSpecs(
   const validDefaultModel = tryValidModel(options?.defaultModel);
   const validDefaultEffort = tryValidEffort(options?.defaultEffort);
   const defaultId =
-    validDefaultModel ?? DEFAULT_CLOUD_WORKER_SETTINGS.codexStandardModel;
+    validDefaultModel ?? DEFAULT_CLOUD_WORKER_SETTINGS.codexModel;
 
   const seen = new Set<string>();
   const specs: CodexCloudModelSpec[] = [];

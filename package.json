@@ -1,8 +1,8 @@
 {
   "name": "bb-plugin-cloud-worker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Offload heavy coding, builds, and tests to Claude Cloud or Codex Cloud with a native Codex Cloud provider and tier defaults.",
+  "description": "Offload heavy coding, builds, and tests to Claude Cloud or Codex Cloud with a native Codex Cloud provider and CLI.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -34,7 +34,7 @@
   },
   "bb": {
     "name": "Cloud Worker",
-    "description": "Offload heavy coding, builds, and tests to Claude Cloud or Codex Cloud with a native Codex Cloud provider and tier defaults.",
+    "description": "Offload heavy coding, builds, and tests to Claude Cloud or Codex Cloud with a native Codex Cloud provider and CLI.",
     "branding": {
       "icon": "Cloud"
     },

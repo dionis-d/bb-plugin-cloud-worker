@@ -59,7 +59,6 @@ function makeRun(overrides: Partial<CloudRun> = {}): CloudRun {
     repoPath: "/repo",
     commit: "abcdef1234567890",
     branch: "feat/tests",
-    tier: "standard",
     model: "sonnet",
     effort: "medium",
     parentThreadId: "thr_parent",
@@ -70,38 +69,23 @@ function makeRun(overrides: Partial<CloudRun> = {}): CloudRun {
 }
 
 describe("resolveExecution", () => {
-  it("defaults to standard tier settings on default backend", () => {
+  it("defaults to configured Claude model and effort on default backend", () => {
     expect(resolveExecution(DEFAULT_CLOUD_WORKER_SETTINGS)).toEqual({
       backend: "claude",
-      tier: "standard",
       model: "sonnet",
       effort: "medium",
       envId: null,
     });
   });
 
-  it("uses heavy tier defaults when tier is heavy", () => {
-    expect(
-      resolveExecution(DEFAULT_CLOUD_WORKER_SETTINGS, { tier: "heavy" }),
-    ).toEqual({
-      backend: "claude",
-      tier: "heavy",
-      model: "opus",
-      effort: "high",
-      envId: null,
-    });
-  });
-
-  it("allows explicit model and effort overrides on top of tier defaults", () => {
+  it("allows explicit model and effort overrides on top of defaults", () => {
     expect(
       resolveExecution(DEFAULT_CLOUD_WORKER_SETTINGS, {
-        tier: "standard",
         model: "opus[1m]",
         effort: "xhigh",
       }),
     ).toEqual({
       backend: "claude",
-      tier: "standard",
       model: "opus[1m]",
       effort: "xhigh",
       envId: null,
@@ -117,12 +101,11 @@ describe("resolveExecution", () => {
     ).toThrow("--env is only supported with --backend codex");
   });
 
-  it("resolves codex standard/heavy defaults and envId precedence", () => {
+  it("resolves codex defaults, overrides, and envId precedence", () => {
     expect(
       resolveExecution(DEFAULT_CLOUD_WORKER_SETTINGS, { backend: "codex" }),
     ).toEqual({
       backend: "codex",
-      tier: "standard",
       model: "gpt-6.2-sol",
       effort: "medium",
       envId: null,
@@ -133,13 +116,13 @@ describe("resolveExecution", () => {
         {
           ...DEFAULT_CLOUD_WORKER_SETTINGS,
           defaultBackend: "codex",
+          codexModel: "gpt-6.3-astra",
+          codexEffort: "high",
           codexEnvId: "env_default",
         },
-        { tier: "heavy" },
       ),
     ).toEqual({
       backend: "codex",
-      tier: "heavy",
       model: "gpt-6.3-astra",
       effort: "high",
       envId: "env_default",
@@ -155,7 +138,6 @@ describe("resolveExecution", () => {
       ),
     ).toEqual({
       backend: "codex",
-      tier: "standard",
       model: "gpt-6.2-sol",
       effort: "medium",
       envId: "env_override",
@@ -654,10 +636,8 @@ describe("buildCloudCommand", () => {
           taskFile: "/tmp/task.md",
           name: "lint-fix",
           mode: { kind: "read-only" },
-          tier: "standard",
           model: "sonnet",
           effort: "medium",
-          pollIntervalSeconds: 90,
           timeoutMinutes: 60,
         }),
       ).toThrow(/newline or null/i);
@@ -780,16 +760,15 @@ describe("buildRelayPrompt", () => {
       taskFile: "C:\\temp\\task.md",
       name: "api-tests",
       mode: { kind: "branch", branch: "feat/api-tests" },
-      tier: "heavy",
       model: "opus",
       effort: "high",
-      pollIntervalSeconds: 90,
       timeoutMinutes: 45,
     });
 
     expect(prompt).toContain("bb cloud-worker start --backend claude");
     expect(prompt).toContain("--branch feat/api-tests");
-    expect(prompt).toContain("--tier heavy --model opus --effort high");
+    expect(prompt).toContain("--model opus --effort high");
+    expect(prompt).not.toContain("--tier");
     expect(prompt).toContain("mcp__claude-code-remote__list_events");
     expect(prompt).toContain(
       "wait 60 seconds before the first poll, 90 seconds before the second poll, and 120 seconds between subsequent polls until the newest row is `[turn ended ...]`",
