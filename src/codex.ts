@@ -18,10 +18,34 @@ export interface CodexExecResult {
 
 export type CodexRunner = (input: CodexExecInput) => Promise<CodexExecResult>;
 
+export interface CodexStreamInput {
+  args: readonly string[];
+  stdinText: string;
+  cwd: string;
+  env?: NodeJS.ProcessEnv;
+  onStdoutLine: (line: string) => void;
+}
+
+export interface CodexStreamExit {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  stderr: string;
+  spawnError?: Error;
+}
+
+export interface CodexStreamHandle {
+  done: Promise<CodexStreamExit>;
+  kill: () => void;
+}
+
+export type CodexStreamSpawner = (input: CodexStreamInput) => CodexStreamHandle;
+
 export interface ResolvedCodexCommand {
   command: string;
   prefixArgs: string[];
 }
+
+const MAX_STREAM_STDERR_CHARS = 32_768;
 
 export function resolveCodexCommand(options?: {
   platform?: NodeJS.Platform;
@@ -178,3 +202,99 @@ export function createCodexRunner(
 }
 
 export const defaultCodexRunner: CodexRunner = createCodexRunner();
+
+export function createCodexStreamSpawner(
+  resolveCommand: (options?: {
+    env?: NodeJS.ProcessEnv;
+  }) => ResolvedCodexCommand = (options) => resolveCodexCommand(options),
+): CodexStreamSpawner {
+  return function spawnCodexStream(input: CodexStreamInput): CodexStreamHandle {
+    const { command, prefixArgs } = resolveCommand({ env: input.env });
+    const child = spawn(command, [...prefixArgs, ...input.args], {
+      cwd: input.cwd,
+      env: input.env,
+      shell: false,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stdoutBuffer = "";
+    let stderrTail = "";
+    let settled = false;
+
+    const emitCompleteLines = () => {
+      let newlineIdx = stdoutBuffer.indexOf("\n");
+      while (newlineIdx !== -1) {
+        let line = stdoutBuffer.slice(0, newlineIdx);
+        if (line.endsWith("\r")) {
+          line = line.slice(0, -1);
+        }
+        stdoutBuffer = stdoutBuffer.slice(newlineIdx + 1);
+        input.onStdoutLine(line);
+        newlineIdx = stdoutBuffer.indexOf("\n");
+      }
+    };
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdoutBuffer += chunk;
+      emitCompleteLines();
+    });
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderrTail += chunk;
+      if (stderrTail.length > MAX_STREAM_STDERR_CHARS) {
+        stderrTail = stderrTail.slice(-MAX_STREAM_STDERR_CHARS);
+      }
+    });
+
+    child.stdin.on("error", () => {});
+    child.stdin.end(input.stdinText, "utf8");
+
+    const done = new Promise<CodexStreamExit>((resolve) => {
+      const finish = (exit: CodexStreamExit) => {
+        if (settled) return;
+        settled = true;
+        resolve(exit);
+      };
+
+      child.on("error", (error) => {
+        finish({
+          exitCode: null,
+          signal: null,
+          stderr: stderrTail,
+          spawnError: error,
+        });
+      });
+
+      child.on("close", (code, signal) => {
+        if (stdoutBuffer.length > 0) {
+          const trailing = stdoutBuffer.endsWith("\r")
+            ? stdoutBuffer.slice(0, -1)
+            : stdoutBuffer;
+          stdoutBuffer = "";
+          input.onStdoutLine(trailing);
+        }
+        finish({
+          exitCode: code,
+          signal,
+          stderr: stderrTail,
+        });
+      });
+    });
+
+    return {
+      done,
+      kill: () => {
+        if (settled) return;
+        try {
+          child.kill();
+        } catch {}
+      },
+    };
+  };
+}
+
+export const defaultCodexStreamSpawner: CodexStreamSpawner =
+  createCodexStreamSpawner();

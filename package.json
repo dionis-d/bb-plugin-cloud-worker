@@ -2,12 +2,13 @@
   "name": "bb-plugin-cloud-worker",
   "version": "0.1.0",
   "type": "module",
-  "description": "Configure and launch Claude Cloud worker sessions and relay child threads from BB.",
+  "description": "Configure and run Claude Cloud and Codex Cloud worker sessions, relay child threads, and a native Codex Cloud provider from BB.",
   "license": "MIT",
   "private": true,
   "keywords": [
     "bb-plugin",
     "claude",
+    "codex",
     "cloud-worker"
   ],
   "engines": {
@@ -16,11 +17,12 @@
   },
   "bb": {
     "name": "Cloud Worker",
-    "description": "Configure and launch Claude Cloud worker sessions and relay child threads from BB.",
+    "description": "Configure and run Claude Cloud and Codex Cloud worker sessions, relay child threads, and a native Codex Cloud provider from BB.",
     "branding": {
       "icon": "Cloud"
     },
     "server": "./server.ts",
+    "host": "./host.ts",
     "skills": [
       "skills"
     ]
@@ -31,10 +33,10 @@
     "build": "bb plugin build"
   },
   "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.343",
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.343",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.0.0",
     "better-sqlite3": "^13.0.3",
