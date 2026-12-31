@@ -1875,38 +1875,53 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
 
               if (backend === undefined || backend === "codex") {
                 try {
-                  const threads = await bb.sdk.threads.list({
-                    limit: 100,
-                    signal: ctx.signal,
-                  });
-                  for (const thread of threads) {
-                    if (
-                      thread.providerId !== "codex-cloud" ||
-                      thread.deletedAt !== null
-                    ) {
-                      continue;
-                    }
-                    merged.push({
-                      source: "provider",
-                      backend: "codex",
-                      sessionId: thread.id,
-                      threadId: thread.id,
-                      status: thread.status,
-                      url: null,
-                      envId: null,
-                      name: thread.title ?? thread.titleFallback ?? thread.id,
-                      repoPath: thread.environmentPath ?? "",
-                      commit: null,
-                      branch: thread.environmentBranchName ?? null,
-                      tier: null,
-                      model: null,
-                      effort: null,
-                      parentThreadId: thread.parentThreadId,
-                      relayThreadId: null,
-                      startedAt: new Date(thread.createdAt).toISOString(),
+                  const PAGE_SIZE = 200;
+                  const MAX_PAGES = 10;
+                  for (let page = 0; page < MAX_PAGES; page += 1) {
+                    const threads = await bb.sdk.threads.list({
+                      limit: PAGE_SIZE,
+                      offset: page * PAGE_SIZE,
+                      archived: false,
+                      signal: ctx.signal,
                     });
+                    for (const thread of threads) {
+                      if (
+                        thread.providerId !== "codex-cloud" ||
+                        thread.deletedAt !== null
+                      ) {
+                        continue;
+                      }
+                      merged.push({
+                        source: "provider",
+                        backend: "codex",
+                        sessionId: thread.id,
+                        threadId: thread.id,
+                        status: thread.status,
+                        url: null,
+                        envId: null,
+                        name: thread.title ?? thread.titleFallback ?? thread.id,
+                        repoPath: thread.environmentPath ?? "",
+                        commit: null,
+                        branch: thread.environmentBranchName ?? null,
+                        tier: null,
+                        model: null,
+                        effort: null,
+                        parentThreadId: thread.parentThreadId,
+                        relayThreadId: null,
+                        startedAt: new Date(thread.createdAt).toISOString(),
+                      });
+                    }
+                    if (threads.length < PAGE_SIZE) {
+                      break;
+                    }
                   }
-                } catch {}
+                } catch (error) {
+                  bb.log.warn(
+                    `failed to list native codex-cloud threads: ${
+                      error instanceof Error ? error.message : String(error)
+                    }`,
+                  );
+                }
               }
 
               merged.sort((a, b) => {

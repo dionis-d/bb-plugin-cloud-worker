@@ -2157,4 +2157,62 @@ describe("cloud-worker plugin", () => {
 
     await harness.lifecycle.dispose();
   });
+
+  it("paginates threads.list across pages to find native codex-cloud threads", async () => {
+    const seenOffsets: number[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      sdk: {
+        threads: {
+          list: async (args) => {
+            const offset = args.offset ?? 0;
+            seenOffsets.push(offset);
+            if (offset === 0) {
+              return Array.from({ length: 200 }, (_, index) => ({
+                id: `thr_other_${index}`,
+                providerId: "claude-code",
+                status: "idle",
+                title: `Other ${index}`,
+                titleFallback: null,
+                createdAt: Date.parse("2026-12-31T10:00:00.000Z"),
+                deletedAt: null,
+                parentThreadId: null,
+                environmentPath: "/repos/other",
+                environmentBranchName: null,
+              }));
+            }
+            return [
+              {
+                id: "thr_codex_page2",
+                providerId: "codex-cloud",
+                status: "idle",
+                title: "Codex Cloud: page2",
+                titleFallback: null,
+                createdAt: Date.parse("2026-12-31T17:00:00.000Z"),
+                deletedAt: null,
+                parentThreadId: null,
+                environmentPath: "/repos/demo",
+                environmentBranchName: "main",
+              },
+            ];
+          },
+        },
+      },
+    });
+
+    await createPlugin()(bb);
+
+    const res = await harness.behavior.runCli(["list", "--json"]);
+    expect(res.exitCode).toBe(0);
+    expect(seenOffsets).toEqual([0, 200]);
+    expect(JSON.parse(res.stdout).runs).toEqual([
+      expect.objectContaining({
+        source: "provider",
+        threadId: "thr_codex_page2",
+        name: "Codex Cloud: page2",
+      }),
+    ]);
+
+    await harness.lifecycle.dispose();
+  });
 });
