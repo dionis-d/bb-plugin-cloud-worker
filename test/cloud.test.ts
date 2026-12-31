@@ -347,15 +347,12 @@ describe("codex args and JSONL parser", () => {
     expect(
       buildCodexResumeArgs({
         sessionId: "thread_99",
-        model: "gpt-6.3-astra",
         effort: "high",
       }),
     ).toEqual([
       "exec",
       "resume",
       "--cloud",
-      "--model",
-      "gpt-6.3-astra",
       "--effort",
       "high",
       "--json",

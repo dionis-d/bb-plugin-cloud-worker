@@ -402,12 +402,9 @@ export function buildCodexExecArgs(input: {
 
 export function buildCodexResumeArgs(input: {
   sessionId: string;
-  model?: string;
   effort?: EffortLevel;
 }): string[] {
   const sessionId = validateSessionId(input.sessionId);
-  const model =
-    input.model !== undefined ? validateModel(input.model) : undefined;
   const effort =
     input.effort !== undefined ? validateEffort(input.effort) : undefined;
 
@@ -415,7 +412,6 @@ export function buildCodexResumeArgs(input: {
     "exec",
     "resume",
     "--cloud",
-    ...(model ? ["--model", model] : []),
     ...(effort ? ["--effort", effort] : []),
     "--json",
     sessionId,

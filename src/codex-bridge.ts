@@ -609,7 +609,6 @@ export function createCodexCloudBridge(
               })
             : buildCodexResumeArgs({
                 sessionId: session.codexSessionId,
-                model,
                 effort,
               });
 

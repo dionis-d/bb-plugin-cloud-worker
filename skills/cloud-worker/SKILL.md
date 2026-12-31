@@ -86,7 +86,7 @@ Override a single CLI run with `--backend <claude|codex>`, `--model <model>`, `-
      bb cloud-worker resume --session <sessionId> --message "<message>" --json
      ```
 
-     Pass `--message-file <path>` instead of `--message` for multi-line prompts, plus optional `--model`, `--effort`, `--cwd`, and `--dry-run`.
+     Pass `--message-file <path>` instead of `--message` for multi-line prompts, plus optional `--effort`, `--cwd`, and `--dry-run` (Codex Cloud resume keeps the session's saved model and environment).
    - For **Claude Cloud**, run Claude CLI directly and poll `mcp__claude-code-remote__list_events` again until `[turn ended ...]`:
 
      ```bash

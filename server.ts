@@ -1705,10 +1705,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 default: "codex",
                 description: "Cloud backend (`codex` or `claude`, default `codex`).",
               },
-              model: {
-                type: "string",
-                description: "Optional model override for the follow-up turn.",
-              },
               effort: {
                 type: "enum",
                 values: EFFORT_LEVELS,
@@ -1794,7 +1790,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
               try {
                 args = buildCodexResumeArgs({
                   sessionId,
-                  model: options.model,
                   effort: options.effort as EffortLevel | undefined,
                 });
               } catch (error) {
