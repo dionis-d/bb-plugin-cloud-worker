@@ -389,7 +389,10 @@ export function createCodexCloudBridge(
           );
           return;
         }
-        io.sendResult(request.id, { models: listModels() });
+        io.sendResult(request.id, {
+          models: listModels(),
+          selectedOnlyModels: [],
+        });
         return;
       }
 

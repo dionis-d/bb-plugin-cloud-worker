@@ -278,8 +278,12 @@ describe("codex-cloud provider bridge", () => {
       harness.sendRequest(1, "model/list", {});
       const response = await harness.waitForResponse(1);
       expect(response.error).toBeUndefined();
-      const result = response.result as { models: AvailableModel[] };
+      const result = response.result as {
+        models: AvailableModel[];
+        selectedOnlyModels: AvailableModel[];
+      };
       expect(result.models).toEqual(CODEX_CLOUD_MODELS);
+      expect(result.selectedOnlyModels).toEqual([]);
       expect(result.models.filter((m) => m.isDefault).map((m) => m.id)).toEqual([
         "gpt-6.2-sol",
       ]);
