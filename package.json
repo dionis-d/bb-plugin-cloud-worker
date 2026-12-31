@@ -2,22 +2,39 @@
   "name": "bb-plugin-cloud-worker",
   "version": "0.1.0",
   "type": "module",
-  "description": "Configure and run Claude Cloud and Codex Cloud worker sessions, relay child threads, and a native Codex Cloud provider from BB.",
+  "description": "Offload heavy coding, builds, and tests to Claude Cloud or Codex Cloud with a native Codex Cloud provider and tier defaults.",
   "license": "MIT",
-  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dionis-d/bb-plugin-cloud-worker.git"
+  },
   "keywords": [
     "bb-plugin",
     "claude",
     "codex",
     "cloud-worker"
   ],
+  "files": [
+    "server.ts",
+    "host.ts",
+    "src/**/*.ts",
+    "skills",
+    "dist/*.js",
+    "dist/*.meta.json",
+    "!dist/*.map",
+    "README.md",
+    "PLUGIN_OVERVIEW.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
   "engines": {
     "bb": ">=0.52",
-    "bbPluginSdk": ">=0.6.343"
+    "bbPluginSdk": ">=0.6.343 <0.7",
+    "node": ">=22"
   },
   "bb": {
     "name": "Cloud Worker",
-    "description": "Configure and run Claude Cloud and Codex Cloud worker sessions, relay child threads, and a native Codex Cloud provider from BB.",
+    "description": "Offload heavy coding, builds, and tests to Claude Cloud or Codex Cloud with a native Codex Cloud provider and tier defaults.",
     "branding": {
       "icon": "Cloud"
     },
@@ -25,6 +42,12 @@
     "host": "./host.ts",
     "skills": [
       "skills"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "cloud-and-remote",
+    "secondaryCategories": [
+      "agents-and-providers"
     ]
   },
   "scripts": {

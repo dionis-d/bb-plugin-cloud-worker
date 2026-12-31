@@ -50,3 +50,8 @@ npm test
 bb plugin build
 bb plugin doctor
 ```
+
+## Security and license
+
+- Security model and vulnerability reporting: [SECURITY.md](./SECURITY.md)
+- License: [MIT](./LICENSE)
