@@ -106,9 +106,6 @@ describe("cloud-worker plugin", () => {
       codexHeavyModel: "gpt-6.3-astra",
       codexHeavyEffort: "high",
       codexEnvId: "",
-      codexRelayProvider: "codex",
-      codexRelayModel: "gpt-6-luna",
-      codexRelayEffort: "low",
       pollIntervalSeconds: 90,
       timeoutMinutes: 60,
       extraRules: "",
@@ -119,7 +116,6 @@ describe("cloud-worker plugin", () => {
       standardModel: "sonnet[1m]",
       heavyEffort: "xhigh",
       codexEnvId: "env_team-1",
-      codexRelayProvider: "antigravity-cli",
       pollIntervalSeconds: 45,
       extraRules: "- Run vitest before pushing.",
     });
@@ -131,7 +127,6 @@ describe("cloud-worker plugin", () => {
       standardModel: "sonnet[1m]",
       heavyEffort: "xhigh",
       codexEnvId: "env_team-1",
-      codexRelayProvider: "antigravity-cli",
       pollIntervalSeconds: 45,
       extraRules: "- Run vitest before pushing.",
     });
@@ -144,9 +139,6 @@ describe("cloud-worker plugin", () => {
     ).rejects.toThrow();
     await expect(
       harness.behavior.setSettings({ defaultBackend: "invalid" }),
-    ).rejects.toThrow();
-    await expect(
-      harness.behavior.setSettings({ codexRelayProvider: "unknown" }),
     ).rejects.toThrow();
     await expect(
       harness.behavior.setSettings({ pollIntervalSeconds: 5 }),
@@ -600,7 +592,9 @@ describe("cloud-worker plugin", () => {
 
     expect(realRes.exitCode).toBe(0);
     expect(JSON.parse(realRes.stdout)).toMatchObject({
+      threadId: "thr_relay_99",
       relayThreadId: "thr_relay_99",
+      providerId: "claude-code",
       parentThreadId: "thr_coord",
       title: "Cloud relay: heavy-audit",
       tier: "heavy",
@@ -1204,41 +1198,140 @@ describe("cloud-worker plugin", () => {
     await harness.lifecycle.dispose();
   });
 
-  it("spawns codex relay threads with provider-appropriate permissionMode (codex -> auto, antigravity-cli -> full)", async () => {
+  it("registers the native codex-cloud provider and derives provider options from settings", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      settings: {
+        codexEnvId: "env_team",
+        timeoutMinutes: 90,
+        extraRules: "- Keep commits small.",
+      },
+    });
+    await createPlugin()(bb);
+
+    expect(harness.inspection.registrations.providerRegistrations).toHaveLength(
+      1,
+    );
+    const provider = harness.inspection.registrations.providerRegistrations[0]!;
+    expect(provider).toMatchObject({
+      id: "codex-cloud",
+      displayName: "Codex Cloud",
+      family: "codex",
+      icon: "Cloud",
+      experimental_visibility: "always",
+      maintenance: { health: true, usage: false, installation: false },
+      capabilities: {
+        supportsServiceTier: false,
+        supportsNativeUserQuestion: false,
+        fork: "none",
+        supportsManualCompaction: false,
+        supportsThreadArchive: false,
+        supportsThreadRename: false,
+        permissionModes: ["full"],
+        reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+      },
+      composerActions: [],
+      models: {
+        scope: "host",
+      },
+    });
+    expect(provider.models.fallback?.map((m) => m.id)).toEqual([
+      "gpt-6.2-sol",
+      "gpt-6.3-astra",
+      "gpt-6.2-astra",
+      "gpt-6.1-sol",
+      "gpt-6-luna",
+    ]);
+
+    const derived = provider.deriveProviderOptions?.({
+      threadId: "thr_1",
+      projectId: "proj_1",
+      model: "gpt-6.2-sol",
+      permissionMode: "full",
+      settings: {
+        codexEnvId: "env_team",
+        timeoutMinutes: 90,
+        extraRules: "- Keep commits small.",
+      },
+    });
+    expect(derived).toEqual({
+      codexEnvId: "env_team",
+      timeoutMinutes: 90,
+      extraRules: "- Keep commits small.",
+    });
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("spawns native codex-cloud threads directly and rejects unpushed commits or mismatched --env", async () => {
     const parentThread = makeThreadResponse({
       id: "thr_coord",
       projectId: "proj_main",
       environmentId: "env_main",
     });
     const spawnedThread = makeThreadResponse({
-      id: "thr_relay_codex",
+      id: "thr_codex_native",
       projectId: "proj_main",
       environmentId: "env_main",
       parentThreadId: "thr_coord",
     });
 
+    let pushed = true;
     const { bb, harness } = createFakePluginHost({
       pluginId: "cloud-worker",
+      settings: {
+        codexEnvId: "env_configured",
+        extraRules: "- Report check totals.",
+      },
       sdk: {
         threads: {
           get: async () => parentThread,
           spawn: async () => spawnedThread,
+          listRunning: async () => [],
         },
         environments: {
-          get: async () => makeFakeEnvironment({ id: "env_main", path: "/repos/proj" }),
+          get: async () =>
+            makeFakeEnvironment({
+              id: "env_main",
+              hostId: "host_1",
+              path: "/repos/proj",
+            }),
+        },
+        files: {
+          read: async () => ({
+            path: "/tmp/task.md",
+            content: "Run typecheck and unit tests.",
+            contentEncoding: "utf8" as const,
+            sha256: "abc",
+            sizeBytes: 29,
+          }),
+        },
+        plugins: {
+          callRpc: async () => ({
+            globalLimit: 6,
+            hosts: [{ id: "host_1", name: "MainPC", effectiveLimit: 4 }],
+          }),
         },
       },
     });
 
-    await createPlugin({ platform: "linux" })(bb);
+    await createPlugin({
+      git: async () => ({
+        repoRoot: "/repos/proj",
+        commit: "abc123def456",
+        pushedToRemote: pushed,
+        dirty: false,
+      }),
+      platform: "linux",
+    })(bb);
 
-    const codexSpawnRes = await harness.behavior.runCli(
+    const mismatchedEnvRes = await harness.behavior.runCli(
       [
         "spawn",
         "--backend",
         "codex",
         "--env",
-        "env_ci",
+        "env_other",
         "--task-file",
         "/tmp/task.md",
         "--name",
@@ -1248,39 +1341,13 @@ describe("cloud-worker plugin", () => {
       ],
       { cwd: "/repos/proj", threadId: "thr_coord" },
     );
-    expect(codexSpawnRes.exitCode).toBe(0);
-    expect(JSON.parse(codexSpawnRes.stdout)).toMatchObject({
-      relayThreadId: "thr_relay_codex",
-      backend: "codex",
-      envId: "env_ci",
-      title: "Cloud relay (codex): codex-gate",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      relayProvider: "codex",
-      relayModel: "gpt-6-luna",
-      relayEffort: "low",
-    });
+    expect(mismatchedEnvRes.exitCode).toBe(1);
+    const mismatchErr = JSON.parse(mismatchedEnvRes.stdout);
+    expect(mismatchErr.error.code).toBe("invalid_value");
+    expect(mismatchErr.error.hint).toContain("bb cloud-worker start --backend codex --env");
 
-    const firstSpawn = harness.inspection.sdk.callsTo("threads.spawn")[0]?.[0];
-    expect(firstSpawn).toMatchObject({
-      providerId: "codex",
-      model: "gpt-6-luna",
-      reasoningLevel: "low",
-      permissionMode: "auto",
-      title: "Cloud relay (codex): codex-gate",
-      prompt: expect.stringContaining("bb cloud-worker start --backend codex"),
-    });
-    expect(firstSpawn).toMatchObject({
-      prompt: expect.stringContaining("--env env_ci"),
-    });
-
-    await harness.behavior.setSettings({
-      codexRelayProvider: "antigravity-cli",
-      codexRelayModel: "gemini-4-helium",
-      codexRelayEffort: "medium",
-    });
-
-    const agyDryRes = await harness.behavior.runCli(
+    pushed = false;
+    const unpushedRes = await harness.behavior.runCli(
       [
         "spawn",
         "--backend",
@@ -1288,29 +1355,221 @@ describe("cloud-worker plugin", () => {
         "--task-file",
         "/tmp/task.md",
         "--name",
-        "agy-relay",
+        "codex-unpushed",
         "--read-only",
-        "--dry-run",
         "--json",
       ],
       { cwd: "/repos/proj", threadId: "thr_coord" },
     );
-    expect(agyDryRes.exitCode).toBe(0);
-    const agyBody = JSON.parse(agyDryRes.stdout);
-    expect(agyBody).toMatchObject({
-      dryRun: true,
+    expect(unpushedRes.exitCode).toBe(1);
+    expect(JSON.parse(unpushedRes.stdout).error.code).toBe("unpushed_commit");
+    expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
+
+    pushed = true;
+    const codexSpawnRes = await harness.behavior.runCli(
+      [
+        "spawn",
+        "--backend",
+        "codex",
+        "--env",
+        "env_configured",
+        "--task-file",
+        "/tmp/task.md",
+        "--name",
+        "codex-gate",
+        "--branch",
+        "feat/codex-native",
+        "--tier",
+        "heavy",
+        "--json",
+      ],
+      { cwd: "/repos/proj", threadId: "thr_coord" },
+    );
+    expect(codexSpawnRes.exitCode).toBe(0);
+    expect(JSON.parse(codexSpawnRes.stdout)).toEqual({
+      threadId: "thr_codex_native",
+      relayThreadId: null,
+      providerId: "codex-cloud",
+      parentThreadId: "thr_coord",
+      title: "Codex Cloud: codex-gate",
       backend: "codex",
-      relayProvider: "antigravity-cli",
-      relayModel: "gemini-4-helium",
-      relayEffort: "medium",
+      envId: "env_configured",
+      tier: "heavy",
+      model: "gpt-6.3-astra",
+      effort: "high",
+      branch: "feat/codex-native",
+      commit: "abc123def456",
     });
-    expect(agyBody.spawn).toMatchObject({
-      providerId: "antigravity-cli",
-      model: "gemini-4-helium",
-      reasoningLevel: "medium",
+
+    const spawnCall = harness.inspection.sdk.callsTo("threads.spawn")[0]?.[0] as
+      | { prompt?: string }
+      | undefined;
+    expect(spawnCall).toMatchObject({
+      projectId: "proj_main",
+      environment: { type: "reuse", environmentId: "env_main" },
+      providerId: "codex-cloud",
+      model: "gpt-6.3-astra",
+      reasoningLevel: "high",
       permissionMode: "full",
-      title: "Cloud relay (codex): agy-relay",
+      parentThreadId: "thr_coord",
+      visibility: "visible",
+      title: "Codex Cloud: codex-gate",
     });
+    expect(spawnCall?.prompt).toContain("Rules from the coordinator.");
+    expect(spawnCall?.prompt).toContain("origin/feat/codex-native");
+    expect(spawnCall?.prompt).toContain("commit abc123def456");
+    expect(spawnCall?.prompt).toContain("- Report check totals.");
+    expect(spawnCall?.prompt).toContain("Run typecheck and unit tests.");
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("enforces pre-flight concurrency limits in spawn and degrades gracefully when concurrency-limit RPC fails", async () => {
+    const parentThread = makeThreadResponse({
+      id: "thr_coord",
+      projectId: "proj_main",
+      environmentId: "env_main",
+    });
+    const spawnedThread = makeThreadResponse({
+      id: "thr_spawned",
+      projectId: "proj_main",
+      environmentId: "env_main",
+      parentThreadId: "thr_coord",
+    });
+
+    let running: { id: string; hostId: string | null }[] = [
+      { id: "thr_a", hostId: "host_1" },
+      { id: "thr_b", hostId: "host_2" },
+    ];
+    let rpcMode: "global_full" | "host_full" | "under_limit" | "rpc_error" =
+      "global_full";
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      sdk: {
+        threads: {
+          get: async () => parentThread,
+          spawn: async () => spawnedThread,
+          listRunning: async () => running,
+        },
+        environments: {
+          get: async () =>
+            makeFakeEnvironment({
+              id: "env_main",
+              hostId: "host_1",
+              path: "/repos/proj",
+            }),
+        },
+        plugins: {
+          callRpc: async () => {
+            if (rpcMode === "rpc_error") {
+              throw new Error("plugin concurrency-limit is disabled");
+            }
+            if (rpcMode === "global_full") {
+              return {
+                globalLimit: 2,
+                hosts: [{ id: "host_1", name: "MainPC", effectiveLimit: 8 }],
+              };
+            }
+            if (rpcMode === "host_full") {
+              return {
+                globalLimit: null,
+                hosts: [{ id: "host_1", name: "MainPC", effectiveLimit: 2 }],
+              };
+            }
+            return {
+              globalLimit: 6,
+              hosts: [{ id: "host_1", name: "MainPC", effectiveLimit: 4 }],
+            };
+          },
+        },
+      },
+    });
+
+    await createPlugin({ platform: "linux" })(bb);
+
+    const globalBlocked = await harness.behavior.runCli(
+      [
+        "spawn",
+        "--backend",
+        "claude",
+        "--task-file",
+        "/tmp/task.md",
+        "--name",
+        "blocked-global",
+        "--read-only",
+        "--json",
+      ],
+      { cwd: "/repos/proj", threadId: "thr_coord" },
+    );
+    expect(globalBlocked.exitCode).toBe(1);
+    const globalErr = JSON.parse(globalBlocked.stdout);
+    expect(globalErr.error.code).toBe("concurrency_limit_reached");
+    expect(globalErr.error.message).toContain("2 of 2");
+    expect(globalErr.error.hint).toContain("bb concurrency-limit global 3");
+    expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
+
+    rpcMode = "host_full";
+    running = [
+      { id: "thr_a", hostId: "host_1" },
+      { id: "thr_b", hostId: "host_1" },
+    ];
+    const hostBlocked = await harness.behavior.runCli(
+      [
+        "spawn",
+        "--backend",
+        "claude",
+        "--task-file",
+        "/tmp/task.md",
+        "--name",
+        "blocked-host",
+        "--read-only",
+        "--json",
+      ],
+      { cwd: "/repos/proj", threadId: "thr_coord" },
+    );
+    expect(hostBlocked.exitCode).toBe(1);
+    const hostErr = JSON.parse(hostBlocked.stdout);
+    expect(hostErr.error.code).toBe("concurrency_limit_reached");
+    expect(hostErr.error.message).toContain("MainPC");
+    expect(hostErr.error.hint).toContain("bb concurrency-limit host host_1 3");
+    expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
+
+    rpcMode = "under_limit";
+    const allowed = await harness.behavior.runCli(
+      [
+        "spawn",
+        "--backend",
+        "claude",
+        "--task-file",
+        "/tmp/task.md",
+        "--name",
+        "allowed-run",
+        "--read-only",
+        "--json",
+      ],
+      { cwd: "/repos/proj", threadId: "thr_coord" },
+    );
+    expect(allowed.exitCode).toBe(0);
+    expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+
+    rpcMode = "rpc_error";
+    const degraded = await harness.behavior.runCli(
+      [
+        "spawn",
+        "--backend",
+        "claude",
+        "--task-file",
+        "/tmp/task.md",
+        "--name",
+        "degraded-run",
+        "--read-only",
+        "--json",
+      ],
+      { cwd: "/repos/proj", threadId: "thr_coord" },
+    );
+    expect(degraded.exitCode).toBe(0);
+    expect(harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(2);
 
     await harness.lifecycle.dispose();
   });

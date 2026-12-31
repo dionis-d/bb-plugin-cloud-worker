@@ -5,19 +5,19 @@ import {
   buildCloudCommand,
   buildCodexExecArgs,
   buildCodexResumeArgs,
+  buildPollSchedule,
   buildRelayPrompt,
   buildTaskDocument,
+  evaluateConcurrencyLimit,
   isInteractivePrompt,
   parseCloudSessionOutput,
   parseCodexJsonlOutput,
-  permissionModeForRelayProvider,
   resolveExecution,
   validateBackend,
   validateBranch,
   validateEffort,
   validateEnvId,
   validateModel,
-  validateRelayProvider,
   validateSessionId,
   validateSessionName,
   type CloudRun,
@@ -157,19 +157,10 @@ describe("resolveExecution", () => {
 });
 
 describe("boundary validators", () => {
-  it("validates backends, relay providers, env ids, session ids, and permission modes", () => {
+  it("validates backends, env ids, and session ids", () => {
     expect(validateBackend("claude")).toBe("claude");
     expect(validateBackend("codex")).toBe("codex");
     expect(() => validateBackend("other")).toThrow();
-
-    expect(validateRelayProvider("claude-code")).toBe("claude-code");
-    expect(validateRelayProvider("codex")).toBe("codex");
-    expect(validateRelayProvider("antigravity-cli")).toBe("antigravity-cli");
-    expect(() => validateRelayProvider("qwen")).toThrow();
-
-    expect(permissionModeForRelayProvider("claude-code")).toBe("auto");
-    expect(permissionModeForRelayProvider("codex")).toBe("auto");
-    expect(permissionModeForRelayProvider("antigravity-cli")).toBe("full");
 
     expect(validateEnvId("")).toBe("");
     expect(validateEnvId("env_prod.1-a")).toBe("env_prod.1-a");
@@ -522,8 +513,84 @@ describe("parseCloudSessionOutput and isInteractivePrompt", () => {
   });
 });
 
+describe("buildPollSchedule", () => {
+  it("computes stepped polling schedule and clamps bounds", () => {
+    expect(buildPollSchedule(90)).toEqual([60, 90, 120]);
+    expect(buildPollSchedule(15)).toEqual([15, 15, 20]);
+    expect(buildPollSchedule(600)).toEqual([400, 600, 600]);
+  });
+});
+
+describe("evaluateConcurrencyLimit", () => {
+  it("blocks when global limit is reached", () => {
+    const verdict = evaluateConcurrencyLimit({
+      running: [
+        { id: "thr_1", hostId: "host_a" },
+        { id: "thr_2", hostId: "host_b" },
+      ],
+      targetHostId: "host_a",
+      config: {
+        globalLimit: 2,
+        hosts: [{ id: "host_a", name: "PC", effectiveLimit: 8 }],
+      },
+    });
+
+    expect(verdict.blocked).toBe(true);
+    if (verdict.blocked) {
+      expect(verdict.message).toContain("2 of 2");
+      expect(verdict.hint).toContain("bb concurrency-limit global 3");
+    }
+  });
+
+  it("blocks when host limit is reached", () => {
+    const verdict = evaluateConcurrencyLimit({
+      running: [
+        { id: "thr_1", hostId: "host_a" },
+        { id: "thr_2", hostId: "host_a" },
+        { id: "thr_3", hostId: "host_b" },
+      ],
+      targetHostId: "host_a",
+      config: {
+        globalLimit: null,
+        hosts: [{ id: "host_a", name: "MainPC", effectiveLimit: 2 }],
+      },
+    });
+
+    expect(verdict.blocked).toBe(true);
+    if (verdict.blocked) {
+      expect(verdict.message).toContain("MainPC");
+      expect(verdict.message).toContain("2 of 2");
+      expect(verdict.hint).toContain("bb concurrency-limit host host_a 3");
+    }
+  });
+
+  it("allows spawning when under both global and host limits or host is unknown", () => {
+    expect(
+      evaluateConcurrencyLimit({
+        running: [{ id: "thr_1", hostId: "host_a" }],
+        targetHostId: "host_a",
+        config: {
+          globalLimit: 4,
+          hosts: [{ id: "host_a", name: "MainPC", effectiveLimit: 2 }],
+        },
+      }),
+    ).toEqual({ blocked: false });
+
+    expect(
+      evaluateConcurrencyLimit({
+        running: [{ id: "thr_1", hostId: "host_other" }],
+        targetHostId: "host_missing",
+        config: {
+          globalLimit: null,
+          hosts: [{ id: "host_a", name: "MainPC", effectiveLimit: 1 }],
+        },
+      }),
+    ).toEqual({ blocked: false });
+  });
+});
+
 describe("buildRelayPrompt", () => {
-  it("includes exact start command, polling interval, timeout, and safety rules", () => {
+  it("includes exact start command, stepped polling schedule, timeout, and safety rules", () => {
     const prompt = buildRelayPrompt({
       repoDir: "C:\\repos\\my app",
       taskFile: "C:\\temp\\task.md",
@@ -540,37 +607,13 @@ describe("buildRelayPrompt", () => {
     expect(prompt).toContain("--branch feat/api-tests");
     expect(prompt).toContain("--tier heavy --model opus --effort high");
     expect(prompt).toContain("mcp__claude-code-remote__list_events");
-    expect(prompt).toContain("every 90 seconds");
+    expect(prompt).toContain(
+      "wait 60 seconds before the first poll, 90 seconds before the second poll, and 120 seconds between subsequent polls until the newest row is `[turn ended ...]`",
+    );
     expect(prompt).toContain("after 45 minutes");
-    expect(prompt).toContain("[turn ended ...]");
     expect(prompt).toContain("Never answer folder trust or confirmation prompts");
     expect(prompt).toContain("Never stop bun, node, or docker processes by name");
     expect(prompt).toContain("word-for-word");
-  });
-
-  it("builds Codex relay prompt that waits for start --backend codex and reports finalMessage", () => {
-    const prompt = buildRelayPrompt({
-      repoDir: "/repos/app",
-      taskFile: "/tmp/task.md",
-      name: "codex-check",
-      mode: { kind: "read-only" },
-      tier: "standard",
-      model: "gpt-6.2-sol",
-      effort: "medium",
-      pollIntervalSeconds: 90,
-      timeoutMinutes: 60,
-      backend: "codex",
-      envId: "env_ci",
-    });
-
-    expect(prompt).toContain("bb cloud-worker start --backend codex");
-    expect(prompt).toContain("--read-only");
-    expect(prompt).toContain("--env env_ci");
-    expect(prompt).toContain("waits until the Codex Cloud turn completes");
-    expect(prompt).toContain("finalMessage");
-    expect(prompt).toContain("word-for-word");
-    expect(prompt).toContain("Never stop bun, node, or docker processes by name");
-    expect(prompt).not.toContain("mcp__claude-code-remote__list_events");
   });
 });
 
