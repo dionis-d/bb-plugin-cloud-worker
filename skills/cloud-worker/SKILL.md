@@ -13,7 +13,7 @@ Use the cloud when the user asks for it, or for heavy self-contained work while 
 
 Pick a backend with `--backend <claude|codex>` (or set `defaultBackend` in Settings).
 
-- **Codex Cloud (`codex-cloud` provider / `--backend codex`)** uses the user's ChatGPT Codex quota, so it stays available even when Claude is rate-limited. Threads on the native `codex-cloud` provider run `codex exec --cloud --json` on turn 1 and `codex exec resume --cloud --json` on follow-up turns directly inside BB (no relay child needed).
+- **Codex Cloud (`codex-cloud` provider / `--backend codex`)** uses the user's ChatGPT Codex quota, so it stays available even when Claude is rate-limited. The `codex-cloud` provider is listed on hosts where `codex` is installed (`visibility: "installed"`), updates its model catalog dynamically from Settings (`codexStandardModel`, `codexStandardEffort`, `codexHeavyModel`, including custom model slugs), classifies rate-limit/auth/overload/connection/context-window errors automatically for BB's `provider-retry` plugin and UI, and runs `codex exec --cloud --json` on turn 1 and `codex exec resume --cloud --json` on follow-up turns directly inside BB (no relay child needed).
 - **Claude Cloud (`--backend claude`)** counts against the user's Claude plan limits and starts asynchronously. A Claude Code thread or relay child polls `mcp__claude-code-remote__list_events` on a stepped schedule (`60s` -> `90s` -> `120s` at the default `90s` setting) until `[turn ended ...]`.
 
 Keep the work local when any of these apply.
@@ -32,9 +32,12 @@ Keep the work local when any of these apply.
 - No working `gh pr` or `gh issue` commands. Git hooks are not installed unless the task installs them.
 - No pre-installed dependencies. If a repository hook blocks Git commands until dependencies are installed, make dependency installation the first step of the task.
 
-## Configuration and tiers
+## Configuration, readiness, and tiers
 
-Defaults live in **Settings -> Installed plugins -> Cloud Worker** or via `bb plugin config cloud-worker`. Inspect the active values with `bb cloud-worker config`.
+Defaults live in **Settings -> Installed plugins -> Cloud Worker** (with Claude settings labeled `Claude standard model`, `Claude heavy model`, `Claude relay child model`, `Claude poll interval (seconds)`, etc.) or via `bb plugin config cloud-worker`.
+
+- Inspect active settings with `bb cloud-worker config [--json]`.
+- Run a single local readiness check across Claude CLI, Codex CLI (`--version` and `codex login status`), the `codex-cloud` provider, effective defaults, and host/global concurrency slots with `bb cloud-worker status [--json]`.
 
 Pick the task tier with `--tier`.
 
@@ -90,7 +93,7 @@ Override a single CLI run with `--backend <claude|codex>`, `--model <model>`, `-
      claude -p "<message>" --cloud <sessionId> < /dev/null
      ```
 
-6. Review recorded CLI sessions at any time with `bb cloud-worker list [--backend claude|codex] [--limit 1..100] [--json]`.
+6. Review recorded CLI runs and native `codex-cloud` threads together newest first with `bb cloud-worker list [--backend claude|codex] [--limit 1..100] [--json]` (`--backend claude` lists Claude CLI runs only; `--backend codex` includes both CLI Codex runs and native `codex-cloud` threads with their current thread status).
 7. Before opening a pull request, fetch the pushed branch locally, check that the diff stays in scope and the default branch did not move, scan new commits for secrets, and run any local Git hook checks the cloud clone skipped.
 
 If `bb cloud-worker start` on Claude Cloud stops on a folder trust or confirmation prompt, hand that prompt to the user. Never answer it automatically.
