@@ -345,6 +345,17 @@ export function buildTaskDocument(input: {
   return document;
 }
 
+const PATH_CONTROL_CHARS_PATTERN = /[\r\n\0]/;
+
+function assertSafePath(label: string, value: string): string {
+  if (value.length === 0 || PATH_CONTROL_CHARS_PATTERN.test(value)) {
+    throw new Error(
+      `${label} must be non-empty and must not contain newline or null characters`,
+    );
+  }
+  return value;
+}
+
 function escapePosixSingleQuotes(value: string): string {
   return value.replaceAll("'", "'\\''");
 }
@@ -357,21 +368,23 @@ export function buildCloudCommand(input: {
   effort: EffortLevel;
   platform: NodeJS.Platform;
 }): string {
+  const cwdRaw = assertSafePath("cwd", input.cwd);
+  const taskFileRaw = assertSafePath("taskFile", input.taskFile);
   const name = validateSessionName(input.name);
   const model = validateModel(input.model);
   const effort = validateEffort(input.effort);
 
   if (input.platform === "win32") {
-    if (input.cwd.includes("'") || input.taskFile.includes("'")) {
+    if (cwdRaw.includes("'") || taskFileRaw.includes("'")) {
       throw new Error(
         "paths on Windows cannot contain single quotes when building the PowerShell launch command",
       );
     }
-    return `Set-Location -LiteralPath '${input.cwd}'; claude --model '${model}' --effort '${effort}' --cloud (Get-Content -Raw -LiteralPath '${input.taskFile}') --name '${name}'`;
+    return `Set-Location -LiteralPath '${cwdRaw}'; claude --model '${model}' --effort '${effort}' --cloud (Get-Content -Raw -LiteralPath '${taskFileRaw}') --name '${name}'`;
   }
 
-  const cwd = escapePosixSingleQuotes(input.cwd);
-  const taskFile = escapePosixSingleQuotes(input.taskFile);
+  const cwd = escapePosixSingleQuotes(cwdRaw);
+  const taskFile = escapePosixSingleQuotes(taskFileRaw);
   return `cd '${cwd}' && claude --model '${model}' --effort '${effort}' --cloud "$(cat '${taskFile}')" --name '${name}'`;
 }
 
@@ -381,6 +394,7 @@ export function buildCodexExecArgs(input: {
   effort: EffortLevel;
   envId?: string | null;
 }): string[] {
+  const cwd = assertSafePath("cwd", input.cwd);
   const model = validateModel(input.model);
   const effort = validateEffort(input.effort);
   const envId = input.envId ? validateEnvId(input.envId) : "";
@@ -395,7 +409,7 @@ export function buildCodexExecArgs(input: {
     ...(envId ? ["--env", envId] : []),
     "--json",
     "-C",
-    input.cwd,
+    cwd,
     "-",
   ];
 }
@@ -638,6 +652,8 @@ export function buildRelayPrompt(input: {
   pollIntervalSeconds: number;
   timeoutMinutes: number;
 }): string {
+  const repoDir = assertSafePath("repoDir", input.repoDir);
+  const taskFile = assertSafePath("taskFile", input.taskFile);
   const name = validateSessionName(input.name);
   const model = validateModel(input.model);
   const effort = validateEffort(input.effort);
@@ -650,13 +666,13 @@ export function buildRelayPrompt(input: {
   const startCmd = [
     "bb cloud-worker start",
     "--backend claude",
-    `--task-file ${quoteCliArg(input.taskFile)}`,
+    `--task-file ${quoteCliArg(taskFile)}`,
     `--name ${name}`,
     modeFlag,
     `--tier ${input.tier}`,
     `--model ${model}`,
     `--effort ${effort}`,
-    `--cwd ${quoteCliArg(input.repoDir)}`,
+    `--cwd ${quoteCliArg(repoDir)}`,
     "--json",
   ].join(" ");
 

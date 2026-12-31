@@ -615,6 +615,54 @@ describe("buildCloudCommand", () => {
       `cd '/home/dev/o'\\''reilly/app' && claude --model 'opus' --effort 'high' --cloud "$(cat '/tmp/it'\\''s-task.md')" --name 'heavy-refactor'`,
     );
   });
+
+  it("rejects empty paths and newline or null control characters in launch paths", () => {
+    for (const badPath of ["", "/tmp/a\nb", "/tmp/a\rb", "/tmp/a\0b"]) {
+      expect(() =>
+        buildCloudCommand({
+          cwd: badPath,
+          taskFile: "/tmp/task.md",
+          name: "lint-fix",
+          model: "sonnet",
+          effort: "medium",
+          platform: "linux",
+        }),
+      ).toThrow(/newline or null/i);
+
+      expect(() =>
+        buildCloudCommand({
+          cwd: "C:\\repos\\app",
+          taskFile: badPath,
+          name: "lint-fix",
+          model: "sonnet",
+          effort: "medium",
+          platform: "win32",
+        }),
+      ).toThrow(/newline or null/i);
+
+      expect(() =>
+        buildCodexExecArgs({
+          cwd: badPath,
+          model: "gpt-6.2-sol",
+          effort: "medium",
+        }),
+      ).toThrow(/newline or null/i);
+
+      expect(() =>
+        buildRelayPrompt({
+          repoDir: badPath,
+          taskFile: "/tmp/task.md",
+          name: "lint-fix",
+          mode: { kind: "read-only" },
+          tier: "standard",
+          model: "sonnet",
+          effort: "medium",
+          pollIntervalSeconds: 90,
+          timeoutMinutes: 60,
+        }),
+      ).toThrow(/newline or null/i);
+    }
+  });
 });
 
 describe("parseCloudSessionOutput and isInteractivePrompt", () => {
