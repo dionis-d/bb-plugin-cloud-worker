@@ -323,3 +323,258 @@ export function createCodexStreamSpawner(
 
 export const defaultCodexStreamSpawner: CodexStreamSpawner =
   createCodexStreamSpawner();
+
+export interface ClaudeCliStatus {
+  installed: boolean;
+  version: string | null;
+  statusMessage: string | null;
+}
+
+export interface CodexCliStatus {
+  installed: boolean;
+  authenticated: boolean;
+  status: "ready" | "unauthenticated" | "not_installed";
+  version: string | null;
+  planLabel: string | null;
+  statusMessage: string | null;
+}
+
+export interface CloudCliStatus {
+  claude: ClaudeCliStatus;
+  codex: CodexCliStatus;
+}
+
+interface LocalCliProbeResult {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  spawnError?: Error;
+}
+
+const CLI_PROBE_TIMEOUT_MS = 5_000;
+const SEMVER_PATTERN = /\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/;
+
+function resolveClaudeCommand(options?: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  existsSync?: (targetPath: string) => boolean;
+  execPath?: string;
+}): ResolvedCodexCommand {
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "win32") {
+    return { command: "claude", prefixArgs: [] };
+  }
+
+  const env = options?.env ?? process.env;
+  const exists = options?.existsSync ?? fsExistsSync;
+  const execPath = options?.execPath ?? process.execPath;
+
+  const rawPath =
+    Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ??
+    "";
+  const dirs = rawPath
+    .split(";")
+    .map((entry) => entry.trim().replace(/^"(.*)"$/, "$1"))
+    .filter((entry) => entry.length > 0);
+
+  for (const dir of dirs) {
+    const exePath = path.win32.join(dir, "claude.exe");
+    if (exists(exePath)) {
+      return { command: exePath, prefixArgs: [] };
+    }
+  }
+
+  for (const dir of dirs) {
+    const cmdPath = path.win32.join(dir, "claude.cmd");
+    if (exists(cmdPath)) {
+      const cliJsPath = path.win32.join(
+        dir,
+        "node_modules",
+        "@anthropic-ai",
+        "claude-code",
+        "cli.js",
+      );
+      if (exists(cliJsPath)) {
+        return {
+          command: resolveWindowsNodeCommand(dir, dirs, exists, execPath),
+          prefixArgs: [cliJsPath],
+        };
+      }
+      return {
+        command: env.ComSpec || env.COMSPEC || "cmd.exe",
+        prefixArgs: ["/d", "/s", "/c", cmdPath],
+      };
+    }
+  }
+
+  return { command: "claude", prefixArgs: [] };
+}
+
+function runLocalCliProbe(
+  resolved: ResolvedCodexCommand,
+  args: readonly string[],
+  signal?: AbortSignal,
+): Promise<LocalCliProbeResult> {
+  if (signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      spawnError: createNamedError("AbortError", "CLI probe aborted"),
+    });
+  }
+
+  return new Promise((resolve) => {
+    const child = spawn(resolved.command, [...resolved.prefixArgs, ...args], {
+      shell: false,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+
+    const finish = (result: LocalCliProbeResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+
+    const killChild = () => {
+      try {
+        child.kill();
+      } catch {}
+    };
+
+    const onAbort = () => {
+      killChild();
+      finish({
+        exitCode: null,
+        stdout,
+        stderr,
+        spawnError: createNamedError("AbortError", "CLI probe aborted"),
+      });
+    };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      killChild();
+      finish({ exitCode: null, stdout, stderr });
+    }, CLI_PROBE_TIMEOUT_MS);
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+
+    child.on("error", (error) => {
+      finish({ exitCode: null, stdout, stderr, spawnError: error });
+    });
+
+    child.on("close", (code) => {
+      finish({ exitCode: code, stdout, stderr });
+    });
+  });
+}
+
+function parseVersionText(text: string): string | null {
+  if (!text) return null;
+  return (
+    text.match(SEMVER_PATTERN)?.[1] ??
+    text.split(/\r?\n/)[0]?.trim() ??
+    null
+  );
+}
+
+async function probeClaudeCli(signal?: AbortSignal): Promise<ClaudeCliStatus> {
+  const res = await runLocalCliProbe(
+    resolveClaudeCommand(),
+    ["--version"],
+    signal,
+  );
+  const text = [res.stdout, res.stderr].join("\n").trim();
+  if (res.spawnError || (res.exitCode !== 0 && !text)) {
+    return {
+      installed: false,
+      version: null,
+      statusMessage:
+        res.spawnError?.message ??
+        "Claude CLI (`claude`) was not found on PATH.",
+    };
+  }
+  return {
+    installed: true,
+    version: parseVersionText(text),
+    statusMessage: text || null,
+  };
+}
+
+async function probeCodexCli(signal?: AbortSignal): Promise<CodexCliStatus> {
+  const codexCmd = resolveCodexCommand();
+  const versionRes = await runLocalCliProbe(codexCmd, ["--version"], signal);
+  const versionText = [versionRes.stdout, versionRes.stderr].join("\n").trim();
+  if (versionRes.spawnError || (versionRes.exitCode !== 0 && !versionText)) {
+    return {
+      installed: false,
+      authenticated: false,
+      status: "not_installed",
+      version: null,
+      planLabel: null,
+      statusMessage: "Codex CLI (`codex`) was not found on PATH.",
+    };
+  }
+
+  const version = parseVersionText(versionText);
+  const loginRes = await runLocalCliProbe(codexCmd, ["login", "status"], signal);
+  if (loginRes.spawnError) {
+    return {
+      installed: false,
+      authenticated: false,
+      status: "not_installed",
+      version: null,
+      planLabel: null,
+      statusMessage: loginRes.spawnError.message,
+    };
+  }
+
+  const loginText = [loginRes.stdout, loginRes.stderr].join("\n").trim();
+  if (loginRes.exitCode !== 0 || /\bnot\s+logged\s+in\b/i.test(loginText)) {
+    return {
+      installed: true,
+      authenticated: false,
+      status: "unauthenticated",
+      version,
+      planLabel: null,
+      statusMessage:
+        loginText || "Not logged in to Codex CLI. Run `codex login`.",
+    };
+  }
+
+  return {
+    installed: true,
+    authenticated: true,
+    status: "ready",
+    version,
+    planLabel: /chatgpt/i.test(loginText) ? "ChatGPT" : null,
+    statusMessage: loginText || null,
+  };
+}
+
+export async function defaultProbeCliStatus(
+  signal?: AbortSignal,
+): Promise<CloudCliStatus> {
+  const [claude, codex] = await Promise.all([
+    probeClaudeCli(signal),
+    probeCodexCli(signal),
+  ]);
+  return { claude, codex };
+}

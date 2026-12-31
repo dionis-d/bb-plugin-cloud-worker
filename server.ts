@@ -40,16 +40,19 @@ import {
 } from "./src/cloud.ts";
 import {
   defaultCodexRunner,
+  defaultProbeCliStatus,
+  type CloudCliStatus,
   type CodexExecInput,
   type CodexRunner,
 } from "./src/codex.ts";
-import { CODEX_CLOUD_FALLBACK_MODELS } from "./src/codex-models.ts";
+import { buildCodexCloudFallbackModels } from "./src/codex-models.ts";
 import { createGitInspector, type GitInspector } from "./src/git.ts";
 import { listRuns, saveRun } from "./src/runs.ts";
 
 export interface CloudWorkerPluginDeps {
   git?: GitInspector;
   codex?: CodexRunner;
+  probeCliStatus?: (signal?: AbortSignal) => Promise<CloudCliStatus>;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   platform?: NodeJS.Platform;
   tempDir?: () => string;
@@ -321,6 +324,150 @@ async function assertWithinConcurrencyLimit(
   }
 }
 
+interface ConcurrencySummary {
+  running: number;
+  globalLimit: number | null;
+  hostId: string | null;
+  hostName: string | null;
+  runningOnHost: number | null;
+  effectiveLimit: number | null;
+  availableSlots: number | null;
+}
+
+interface CloudWorkerStatusPayload {
+  settings: {
+    defaultBackend: CloudBackend;
+    codexEnvId: string;
+    claudeStandard: { model: string; effort: EffortLevel };
+    claudeHeavy: { model: string; effort: EffortLevel };
+    codexStandard: { model: string; effort: EffortLevel };
+    codexHeavy: { model: string; effort: EffortLevel };
+  };
+  codexCloudProvider: {
+    id: "codex-cloud";
+    visibility: "installed";
+  };
+  cli: CloudCliStatus;
+  concurrency: ConcurrencySummary | null;
+}
+
+type ListedCloudRun =
+  | (CloudRun & { source: "cli" })
+  | {
+      source: "provider";
+      backend: "codex";
+      sessionId: string;
+      threadId: string;
+      status: string;
+      url: null;
+      envId: null;
+      name: string;
+      repoPath: string;
+      commit: null;
+      branch: string | null;
+      tier: null;
+      model: null;
+      effort: null;
+      parentThreadId: string | null;
+      relayThreadId: null;
+      startedAt: string;
+    };
+
+async function readConcurrencySummary(
+  bb: BbPluginApi,
+  targetHostId: string | null,
+  signal: AbortSignal | undefined,
+): Promise<ConcurrencySummary | null> {
+  try {
+    const [runningThreads, config] = await Promise.all([
+      bb.sdk.threads.listRunning({ signal }),
+      bb.sdk.plugins.callRpc({
+        pluginId: "concurrency-limit",
+        method: "getConfiguration",
+        outputSchema: concurrencyConfigSchema,
+        signal,
+      }),
+    ]);
+
+    const running = runningThreads.length;
+    const host =
+      targetHostId !== null
+        ? config.hosts.find((entry) => entry.id === targetHostId)
+        : undefined;
+    const hostId = host?.id ?? targetHostId;
+    const hostName = host?.name ?? null;
+    const runningOnHost =
+      hostId !== null
+        ? runningThreads.filter((thread) => thread.hostId === hostId).length
+        : null;
+    const effectiveLimit = host?.effectiveLimit ?? null;
+
+    const remainingCandidates: number[] = [];
+    if (config.globalLimit !== null) {
+      remainingCandidates.push(Math.max(0, config.globalLimit - running));
+    }
+    if (effectiveLimit !== null && runningOnHost !== null) {
+      remainingCandidates.push(Math.max(0, effectiveLimit - runningOnHost));
+    }
+    const availableSlots =
+      remainingCandidates.length > 0 ? Math.min(...remainingCandidates) : null;
+
+    return {
+      running,
+      globalLimit: config.globalLimit,
+      hostId,
+      hostName,
+      runningOnHost,
+      effectiveLimit,
+      availableSlots,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function formatStatusText(status: CloudWorkerStatusPayload): string {
+  const { settings, codexCloudProvider, cli, concurrency } = status;
+  const claudeLine = cli.claude.installed
+    ? `installed (${cli.claude.version ?? "unknown version"})`
+    : `not installed${cli.claude.statusMessage ? ` (${cli.claude.statusMessage})` : ""}`;
+  const codexParts = [
+    cli.codex.status,
+    cli.codex.version ? `v${cli.codex.version}` : null,
+    cli.codex.planLabel ? cli.codex.planLabel : null,
+    !cli.codex.authenticated && cli.codex.statusMessage
+      ? cli.codex.statusMessage
+      : null,
+  ].filter((part): part is string => Boolean(part));
+
+  let concurrencyLine = "unavailable";
+  if (concurrency !== null) {
+    const parts = [
+      `running=${concurrency.running}/${concurrency.globalLimit ?? "unlimited"}`,
+    ];
+    if (concurrency.hostId !== null) {
+      const hostLabel = concurrency.hostName ?? concurrency.hostId;
+      parts.push(
+        `host ${hostLabel}=${concurrency.runningOnHost ?? 0}/${concurrency.effectiveLimit ?? "unlimited"}`,
+      );
+    }
+    if (concurrency.availableSlots !== null) {
+      parts.push(`available=${concurrency.availableSlots}`);
+    }
+    concurrencyLine = parts.join(", ");
+  }
+
+  return [
+    `Default backend: ${settings.defaultBackend}`,
+    `Claude defaults: standard=${settings.claudeStandard.model}/${settings.claudeStandard.effort}, heavy=${settings.claudeHeavy.model}/${settings.claudeHeavy.effort}`,
+    `Codex defaults: standard=${settings.codexStandard.model}/${settings.codexStandard.effort}, heavy=${settings.codexHeavy.model}/${settings.codexHeavy.effort}, env=${settings.codexEnvId || "(none)"}`,
+    `Provider: ${codexCloudProvider.id} (visibility: ${codexCloudProvider.visibility})`,
+    `Claude CLI: ${claudeLine}`,
+    `Codex CLI: ${codexParts.join(" ")}`,
+    `Concurrency: ${concurrencyLine}`,
+  ].join("\n");
+}
+
 function formatConfigText(config: CloudWorkerSettings): string {
   return [
     `defaultBackend: ${config.defaultBackend}`,
@@ -341,12 +488,16 @@ function formatConfigText(config: CloudWorkerSettings): string {
   ].join("\n");
 }
 
-function formatRunsText(runs: CloudRun[]): string {
+function formatRunsText(runs: ListedCloudRun[]): string {
   if (runs.length === 0) {
     return "No cloud worker runs recorded.";
   }
   return runs
     .map((run) => {
+      if (run.source === "provider") {
+        const branchSuffix = run.branch ? `  ${run.branch}` : "";
+        return `${run.startedAt}  codex-cloud  ${run.threadId}  [${run.status}]  ${run.name}${branchSuffix}`;
+      }
       const target = run.branch ?? "read-only";
       const extras = [run.envId ? `env=${run.envId}` : null, run.url].filter(
         (part): part is string => Boolean(part),
@@ -360,6 +511,7 @@ function formatRunsText(runs: CloudRun[]): string {
 export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
   const inspectGit = deps.git ?? createGitInspector();
   const codexRunner = deps.codex ?? defaultCodexRunner;
+  const probeCliStatus = deps.probeCliStatus ?? defaultProbeCliStatus;
   const sleep = deps.sleep ?? defaultSleep;
   const platform = deps.platform ?? process.platform;
   const getTempDir = deps.tempDir ?? tmpdir;
@@ -381,7 +533,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       },
       standardModel: {
         type: "string",
-        label: "Standard model",
+        label: "Claude standard model",
         description:
           "Default Claude model for standard tasks (lint, tests, builds, straightforward fixes).",
         default: DEFAULT_CLOUD_WORKER_SETTINGS.standardModel,
@@ -389,7 +541,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       },
       standardEffort: {
         type: "select",
-        label: "Standard effort",
+        label: "Claude standard effort",
         description: "Default reasoning effort for standard Claude tasks.",
         options: [...EFFORT_LEVELS],
         experimental_optionLabels: EFFORT_OPTION_LABELS,
@@ -398,7 +550,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       },
       heavyModel: {
         type: "string",
-        label: "Heavy model",
+        label: "Claude heavy model",
         description:
           "Default Claude model for heavy tasks (complex debugging, multi-file refactors, architecture).",
         default: DEFAULT_CLOUD_WORKER_SETTINGS.heavyModel,
@@ -406,7 +558,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       },
       heavyEffort: {
         type: "select",
-        label: "Heavy effort",
+        label: "Claude heavy effort",
         description: "Default reasoning effort for heavy Claude tasks.",
         options: [...EFFORT_LEVELS],
         experimental_optionLabels: EFFORT_OPTION_LABELS,
@@ -415,7 +567,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       },
       relayModel: {
         type: "string",
-        label: "Relay child model",
+        label: "Claude relay child model",
         description:
           "Claude Code model for Claude Cloud relay child threads started by `bb cloud-worker spawn`.",
         default: DEFAULT_CLOUD_WORKER_SETTINGS.relayModel,
@@ -423,7 +575,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       },
       relayEffort: {
         type: "select",
-        label: "Relay child effort",
+        label: "Claude relay child effort",
         description: "Reasoning effort for Claude Cloud relay child threads.",
         options: [...EFFORT_LEVELS],
         experimental_optionLabels: EFFORT_OPTION_LABELS,
@@ -474,9 +626,9 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       },
       pollIntervalSeconds: {
         type: "number",
-        label: "Poll interval (seconds)",
+        label: "Claude poll interval (seconds)",
         description:
-          "Seconds between event polls in Claude relay child threads (15 to 600).",
+          "Base interval in seconds for stepped Claude relay polling (15 to 600; default 90 polls at 60s, 90s, then 120s).",
         default: DEFAULT_CLOUD_WORKER_SETTINGS.pollIntervalSeconds,
         experimental_schema: z
           .number()
@@ -530,50 +682,108 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       };
     }
 
-    bb.providers.register({
-      id: "codex-cloud",
-      displayName: "Codex Cloud",
-      family: "codex",
-      icon: "Cloud",
-      strings: {
-        signInHint: "Run `codex login` on this machine, then retry.",
-        expiredHint:
-          "Run `codex login` on this machine to refresh your sign-in.",
-        installUrl: "https://github.com/openai/codex",
-      },
-      experimental_visibility: "always",
-      maintenance: {
-        health: true,
-        usage: false,
-        installation: false,
-      },
-      capabilities: {
-        supportsServiceTier: false,
-        supportsNativeUserQuestion: false,
-        fork: "none",
-        supportsManualCompaction: false,
-        supportsThreadArchive: false,
-        supportsThreadRename: false,
-        permissionModes: ["full"],
-        reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
-      },
-      composerActions: [],
-      models: {
-        scope: "host",
-        fallback: CODEX_CLOUD_FALLBACK_MODELS,
-      },
-      deriveProviderOptions({ settings: current }) {
-        return {
-          codexEnvId:
-            typeof current.codexEnvId === "string" ? current.codexEnvId : "",
-          timeoutMinutes:
-            typeof current.timeoutMinutes === "number"
-              ? current.timeoutMinutes
-              : DEFAULT_CLOUD_WORKER_SETTINGS.timeoutMinutes,
-          extraRules:
-            typeof current.extraRules === "string" ? current.extraRules : "",
-        };
-      },
+    function buildCodexCatalogOptions(
+      current: Pick<
+        CloudWorkerSettings,
+        "codexStandardModel" | "codexStandardEffort" | "codexHeavyModel"
+      >,
+    ) {
+      const extraModels =
+        current.codexHeavyModel &&
+        current.codexHeavyModel !== current.codexStandardModel
+          ? [current.codexHeavyModel]
+          : [];
+      return {
+        defaultModel: current.codexStandardModel,
+        defaultEffort: current.codexStandardEffort,
+        extraModels,
+      };
+    }
+
+    function registerCodexCloudProvider(
+      current: Pick<
+        CloudWorkerSettings,
+        "codexStandardModel" | "codexStandardEffort" | "codexHeavyModel"
+      >,
+    ) {
+      const catalogOptions = buildCodexCatalogOptions(current);
+      return bb.providers.register({
+        id: "codex-cloud",
+        displayName: "Codex Cloud",
+        family: "codex",
+        icon: "Cloud",
+        strings: {
+          signInHint: "Run `codex login` on this machine, then retry.",
+          expiredHint:
+            "Run `codex login` on this machine to refresh your sign-in.",
+          installUrl: "https://github.com/openai/codex",
+        },
+        experimental_visibility: "installed",
+        experimental_bridgeOptions: {
+          defaultModel: catalogOptions.defaultModel,
+          defaultEffort: catalogOptions.defaultEffort,
+          extraModels: catalogOptions.extraModels,
+        },
+        maintenance: {
+          health: true,
+          usage: false,
+          installation: false,
+        },
+        capabilities: {
+          supportsServiceTier: false,
+          supportsNativeUserQuestion: false,
+          fork: "none",
+          supportsManualCompaction: false,
+          supportsThreadArchive: false,
+          supportsThreadRename: false,
+          permissionModes: ["full"],
+          reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+        },
+        composerActions: [],
+        models: {
+          scope: "host",
+          fallback: buildCodexCloudFallbackModels(catalogOptions),
+        },
+        deriveProviderOptions({ settings: currentSettings }) {
+          return {
+            codexEnvId:
+              typeof currentSettings.codexEnvId === "string"
+                ? currentSettings.codexEnvId
+                : "",
+            timeoutMinutes:
+              typeof currentSettings.timeoutMinutes === "number"
+                ? currentSettings.timeoutMinutes
+                : DEFAULT_CLOUD_WORKER_SETTINGS.timeoutMinutes,
+            extraRules:
+              typeof currentSettings.extraRules === "string"
+                ? currentSettings.extraRules
+                : "",
+          };
+        },
+      });
+    }
+
+    const initialSettings = await readSettings();
+    let codexCloudRegistration = registerCodexCloudProvider(initialSettings);
+    settings.onChange((next, prev) => {
+      if (
+        next.codexStandardModel === prev.codexStandardModel &&
+        next.codexStandardEffort === prev.codexStandardEffort &&
+        next.codexHeavyModel === prev.codexHeavyModel
+      ) {
+        return;
+      }
+      const nextEffort = (EFFORT_LEVELS as readonly string[]).includes(
+        next.codexStandardEffort,
+      )
+        ? (next.codexStandardEffort as EffortLevel)
+        : DEFAULT_CLOUD_WORKER_SETTINGS.codexStandardEffort;
+      codexCloudRegistration.dispose();
+      codexCloudRegistration = registerCodexCloudProvider({
+        codexStandardModel: next.codexStandardModel,
+        codexStandardEffort: nextEffort,
+        codexHeavyModel: next.codexHeavyModel,
+      });
     });
 
     bb.cli.register(
@@ -595,6 +805,84 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
               const stdout = options.json
                 ? `${JSON.stringify(current, null, 2)}\n`
                 : `${formatConfigText(current)}\n`;
+              return { exitCode: 0, stdout };
+            },
+          }),
+
+          status: cliCommand({
+            summary:
+              "Check local Claude/Codex CLI readiness, codex-cloud provider, settings, and concurrency slots",
+            options: {
+              json: {
+                type: "boolean",
+                description: "Emit machine-readable JSON.",
+              },
+            },
+            async run({ options }, ctx) {
+              const currentSettings = await readSettings();
+
+              let targetHostId: string | null = null;
+              try {
+                if (ctx.threadId) {
+                  const thread = await bb.sdk.threads.get({
+                    threadId: ctx.threadId,
+                    signal: ctx.signal,
+                  });
+                  if (thread.environmentId) {
+                    const env = await bb.sdk.environments.get({
+                      environmentId: thread.environmentId,
+                      signal: ctx.signal,
+                    });
+                    targetHostId = env.hostId;
+                  }
+                }
+                if (targetHostId === null) {
+                  const sysConfig = await bb.sdk.system.config({
+                    signal: ctx.signal,
+                  });
+                  targetHostId = sysConfig.primaryHostId ?? null;
+                }
+              } catch {
+                targetHostId = null;
+              }
+
+              const [cli, concurrency] = await Promise.all([
+                probeCliStatus(ctx.signal),
+                readConcurrencySummary(bb, targetHostId, ctx.signal),
+              ]);
+
+              const payload: CloudWorkerStatusPayload = {
+                settings: {
+                  defaultBackend: currentSettings.defaultBackend,
+                  codexEnvId: currentSettings.codexEnvId,
+                  claudeStandard: {
+                    model: currentSettings.standardModel,
+                    effort: currentSettings.standardEffort,
+                  },
+                  claudeHeavy: {
+                    model: currentSettings.heavyModel,
+                    effort: currentSettings.heavyEffort,
+                  },
+                  codexStandard: {
+                    model: currentSettings.codexStandardModel,
+                    effort: currentSettings.codexStandardEffort,
+                  },
+                  codexHeavy: {
+                    model: currentSettings.codexHeavyModel,
+                    effort: currentSettings.codexHeavyEffort,
+                  },
+                },
+                codexCloudProvider: {
+                  id: "codex-cloud",
+                  visibility: "installed",
+                },
+                cli,
+                concurrency,
+              };
+
+              const stdout = options.json
+                ? `${JSON.stringify(payload, null, 2)}\n`
+                : `${formatStatusText(payload)}\n`;
               return { exitCode: 0, stdout };
             },
           }),
@@ -1554,7 +1842,8 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
           }),
 
           list: cliCommand({
-            summary: "List recorded cloud worker runs newest first",
+            summary:
+              "List recorded CLI cloud worker runs and native codex-cloud threads newest first",
             options: {
               limit: {
                 type: "integer",
@@ -1566,18 +1855,73 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
               backend: {
                 type: "enum",
                 values: CLOUD_BACKENDS,
-                description: "Filter recorded runs by backend (`claude` or `codex`).",
+                description: "Filter runs by backend (`claude` or `codex`).",
               },
               json: {
                 type: "boolean",
                 description: "Emit machine-readable JSON.",
               },
             },
-            async run({ options }) {
-              const runs = await listRuns(bb.storage.kv, {
+            async run({ options }, ctx) {
+              const backend = options.backend as CloudBackend | undefined;
+              const cliRuns = await listRuns(bb.storage.kv, {
                 limit: options.limit,
-                backend: options.backend as CloudBackend | undefined,
+                backend,
               });
+              const merged: ListedCloudRun[] = cliRuns.map((run) => ({
+                ...run,
+                source: "cli" as const,
+              }));
+
+              if (backend === undefined || backend === "codex") {
+                try {
+                  const threads = await bb.sdk.threads.list({
+                    limit: 100,
+                    signal: ctx.signal,
+                  });
+                  for (const thread of threads) {
+                    if (
+                      thread.providerId !== "codex-cloud" ||
+                      thread.deletedAt !== null
+                    ) {
+                      continue;
+                    }
+                    merged.push({
+                      source: "provider",
+                      backend: "codex",
+                      sessionId: thread.id,
+                      threadId: thread.id,
+                      status: thread.status,
+                      url: null,
+                      envId: null,
+                      name: thread.title ?? thread.titleFallback ?? thread.id,
+                      repoPath: thread.environmentPath ?? "",
+                      commit: null,
+                      branch: thread.environmentBranchName ?? null,
+                      tier: null,
+                      model: null,
+                      effort: null,
+                      parentThreadId: thread.parentThreadId,
+                      relayThreadId: null,
+                      startedAt: new Date(thread.createdAt).toISOString(),
+                    });
+                  }
+                } catch {}
+              }
+
+              merged.sort((a, b) => {
+                const timeDiff =
+                  Date.parse(b.startedAt) - Date.parse(a.startedAt);
+                if (!Number.isNaN(timeDiff) && timeDiff !== 0) {
+                  return timeDiff;
+                }
+                if (a.startedAt !== b.startedAt) {
+                  return b.startedAt.localeCompare(a.startedAt);
+                }
+                return b.sessionId.localeCompare(a.sessionId);
+              });
+
+              const runs = merged.slice(0, options.limit);
               const stdout = options.json
                 ? `${JSON.stringify({ runs }, null, 2)}\n`
                 : `${formatRunsText(runs)}\n`;

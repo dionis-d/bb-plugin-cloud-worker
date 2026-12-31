@@ -382,6 +382,7 @@ describe("cloud-worker plugin", () => {
     expect(JSON.parse(listRes.stdout)).toEqual({
       runs: [
         {
+          source: "cli",
           sessionId: "session_01RealRun",
           backend: "claude",
           url: "https://claude.ai/code/session_01RealRun",
@@ -1218,7 +1219,12 @@ describe("cloud-worker plugin", () => {
       displayName: "Codex Cloud",
       family: "codex",
       icon: "Cloud",
-      experimental_visibility: "always",
+      experimental_visibility: "installed",
+      experimental_bridgeOptions: {
+        defaultModel: "gpt-6.2-sol",
+        defaultEffort: "medium",
+        extraModels: ["gpt-6.3-astra"],
+      },
       maintenance: { health: true, usage: false, installation: false },
       capabilities: {
         supportsServiceTier: false,
@@ -1820,6 +1826,334 @@ describe("cloud-worker plugin", () => {
     expect(textList.exitCode).toBe(0);
     expect(textList.stdout).toContain("codex  codex_1");
     expect(textList.stdout).toContain("claude  session_old_claude");
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("re-registers codex-cloud on settings.onChange with dynamic default model, effort, and custom slug", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+    });
+    await createPlugin()(bb);
+
+    await harness.behavior.setSettings({
+      codexStandardModel: "gpt-6.4-custom",
+      codexStandardEffort: "xhigh",
+      codexHeavyModel: "gpt-6.5-heavy",
+    });
+
+    expect(harness.inspection.registrations.providerRegistrations).toHaveLength(
+      1,
+    );
+    const updated = harness.inspection.registrations.providerRegistrations[0]!;
+    expect(updated.experimental_visibility).toBe("installed");
+    expect(updated.experimental_bridgeOptions).toEqual({
+      defaultModel: "gpt-6.4-custom",
+      defaultEffort: "xhigh",
+      extraModels: ["gpt-6.5-heavy"],
+    });
+    expect(
+      updated.models.fallback?.filter((m) => m.isDefault).map((m) => ({
+        id: m.id,
+        defaultReasoningEffort: m.defaultReasoningEffort,
+      })),
+    ).toEqual([
+      {
+        id: "gpt-6.4-custom",
+        defaultReasoningEffort: "xhigh",
+      },
+    ]);
+    expect(updated.models.fallback?.map((m) => m.id)).toContain("gpt-6.5-heavy");
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("reports local CLI, provider, settings, and concurrency readiness via status", async () => {
+    const parentThread = makeThreadResponse({
+      id: "thr_status",
+      projectId: "proj_main",
+      environmentId: "env_main",
+    });
+
+    let healthy = true;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      settings: {
+        defaultBackend: "codex",
+        codexEnvId: "env_prod",
+      },
+      sdk: {
+        threads: {
+          get: async () => parentThread,
+          listRunning: async () => [
+            { id: "thr_a", hostId: "host_1" },
+            { id: "thr_b", hostId: "host_2" },
+          ],
+        },
+        environments: {
+          get: async () =>
+            makeFakeEnvironment({ id: "env_main", hostId: "host_1" }),
+        },
+        plugins: {
+          callRpc: async () => {
+            if (!healthy) {
+              throw new Error("concurrency-limit unavailable");
+            }
+            return {
+              globalLimit: 6,
+              hosts: [{ id: "host_1", name: "MainPC", effectiveLimit: 4 }],
+            };
+          },
+        },
+      },
+    });
+
+    await createPlugin({
+      probeCliStatus: async () =>
+        healthy
+          ? {
+              claude: {
+                installed: true,
+                version: "2.1.10",
+                statusMessage: "2.1.10 (Claude Code)",
+              },
+              codex: {
+                installed: true,
+                authenticated: true,
+                status: "ready",
+                version: "0.42.0",
+                planLabel: "ChatGPT",
+                statusMessage: "Logged in using ChatGPT",
+              },
+            }
+          : {
+              claude: {
+                installed: false,
+                version: null,
+                statusMessage: "Claude CLI was not found on PATH.",
+              },
+              codex: {
+                installed: true,
+                authenticated: false,
+                status: "unauthenticated",
+                version: "0.42.0",
+                planLabel: null,
+                statusMessage: "Not logged in. Run `codex login`.",
+              },
+            },
+    })(bb);
+
+    const healthyJson = await harness.behavior.runCli(["status", "--json"], {
+      threadId: "thr_status",
+    });
+    expect(healthyJson.exitCode).toBe(0);
+    expect(JSON.parse(healthyJson.stdout)).toEqual({
+      settings: {
+        defaultBackend: "codex",
+        codexEnvId: "env_prod",
+        claudeStandard: { model: "sonnet", effort: "medium" },
+        claudeHeavy: { model: "opus", effort: "high" },
+        codexStandard: { model: "gpt-6.2-sol", effort: "medium" },
+        codexHeavy: { model: "gpt-6.3-astra", effort: "high" },
+      },
+      codexCloudProvider: {
+        id: "codex-cloud",
+        visibility: "installed",
+      },
+      cli: {
+        claude: {
+          installed: true,
+          version: "2.1.10",
+          statusMessage: "2.1.10 (Claude Code)",
+        },
+        codex: {
+          installed: true,
+          authenticated: true,
+          status: "ready",
+          version: "0.42.0",
+          planLabel: "ChatGPT",
+          statusMessage: "Logged in using ChatGPT",
+        },
+      },
+      concurrency: {
+        running: 2,
+        globalLimit: 6,
+        hostId: "host_1",
+        hostName: "MainPC",
+        runningOnHost: 1,
+        effectiveLimit: 4,
+        availableSlots: 3,
+      },
+    });
+
+    const healthyText = await harness.behavior.runCli(["status"], {
+      threadId: "thr_status",
+    });
+    expect(healthyText.exitCode).toBe(0);
+    expect(healthyText.stdout).toContain("Default backend: codex");
+    expect(healthyText.stdout).toContain("Provider: codex-cloud (visibility: installed)");
+    expect(healthyText.stdout).toContain("Claude CLI: installed (2.1.10)");
+    expect(healthyText.stdout).toContain("Codex CLI: ready v0.42.0 ChatGPT");
+    expect(healthyText.stdout).toContain("available=3");
+
+    healthy = false;
+    const degradedJson = await harness.behavior.runCli(["status", "--json"], {
+      threadId: "thr_status",
+    });
+    expect(degradedJson.exitCode).toBe(0);
+    const degraded = JSON.parse(degradedJson.stdout);
+    expect(degraded.cli.claude.installed).toBe(false);
+    expect(degraded.cli.codex.status).toBe("unauthenticated");
+    expect(degraded.concurrency).toBeNull();
+
+    const degradedText = await harness.behavior.runCli(["status"], {
+      threadId: "thr_status",
+    });
+    expect(degradedText.exitCode).toBe(0);
+    expect(degradedText.stdout).toContain("Claude CLI: not installed");
+    expect(degradedText.stdout).toContain("Codex CLI: unauthenticated");
+    expect(degradedText.stdout).toContain("Concurrency: unavailable");
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("merges KV CLI runs and native codex-cloud threads newest first in list and filters by backend", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      sdk: {
+        threads: {
+          list: async () => [
+            {
+              id: "thr_native_newest",
+              providerId: "codex-cloud",
+              status: "active",
+              title: "Codex Cloud: api-tests",
+              titleFallback: null,
+              createdAt: Date.parse("2026-12-31T15:00:00.000Z"),
+              deletedAt: null,
+              parentThreadId: "thr_parent",
+              environmentPath: "/repos/demo",
+              environmentBranchName: "feat/api",
+            },
+            {
+              id: "thr_claude_ignored",
+              providerId: "claude-code",
+              status: "idle",
+              title: "Regular Claude thread",
+              titleFallback: null,
+              createdAt: Date.parse("2026-12-31T16:00:00.000Z"),
+              deletedAt: null,
+              parentThreadId: null,
+              environmentPath: "/repos/demo",
+              environmentBranchName: "main",
+            },
+            {
+              id: "thr_native_deleted",
+              providerId: "codex-cloud",
+              status: "idle",
+              title: "Deleted Codex thread",
+              titleFallback: null,
+              createdAt: Date.parse("2026-12-31T16:30:00.000Z"),
+              deletedAt: Date.parse("2026-12-31T16:35:00.000Z"),
+              parentThreadId: null,
+              environmentPath: "/repos/demo",
+              environmentBranchName: null,
+            },
+          ],
+        },
+      },
+    });
+
+    await createPlugin()(bb);
+
+    await bb.storage.kv.set("run:session_claude_mid", {
+      sessionId: "session_claude_mid",
+      backend: "claude",
+      url: "https://claude.ai/code/session_claude_mid",
+      envId: null,
+      name: "claude-mid",
+      repoPath: "/repos/demo",
+      commit: "111111",
+      branch: "feat/mid",
+      tier: "standard",
+      model: "sonnet",
+      effort: "medium",
+      parentThreadId: null,
+      relayThreadId: null,
+      startedAt: "2026-12-31T14:00:00.000Z",
+    });
+    await bb.storage.kv.set("run:codex_cli_oldest", {
+      sessionId: "codex_cli_oldest",
+      backend: "codex",
+      url: null,
+      envId: null,
+      name: "codex-cli",
+      repoPath: "/repos/demo",
+      commit: "222222",
+      branch: null,
+      tier: "heavy",
+      model: "gpt-6.3-astra",
+      effort: "high",
+      parentThreadId: null,
+      relayThreadId: null,
+      startedAt: "2026-12-31T13:00:00.000Z",
+    });
+
+    const allRes = await harness.behavior.runCli(["list", "--json"]);
+    expect(allRes.exitCode).toBe(0);
+    const allRuns = JSON.parse(allRes.stdout).runs;
+    expect(allRuns.map((r: { sessionId: string; source: string }) => [r.sessionId, r.source])).toEqual([
+      ["thr_native_newest", "provider"],
+      ["session_claude_mid", "cli"],
+      ["codex_cli_oldest", "cli"],
+    ]);
+    expect(allRuns[0]).toMatchObject({
+      source: "provider",
+      backend: "codex",
+      threadId: "thr_native_newest",
+      status: "active",
+      name: "Codex Cloud: api-tests",
+      startedAt: "2026-12-31T15:00:00.000Z",
+    });
+
+    const limited = await harness.behavior.runCli(["list", "--limit", "2", "--json"]);
+    expect(
+      JSON.parse(limited.stdout).runs.map((r: { sessionId: string }) => r.sessionId),
+    ).toEqual(["thr_native_newest", "session_claude_mid"]);
+
+    const claudeOnly = await harness.behavior.runCli([
+      "list",
+      "--backend",
+      "claude",
+      "--json",
+    ]);
+    expect(
+      JSON.parse(claudeOnly.stdout).runs.map((r: { sessionId: string }) => r.sessionId),
+    ).toEqual(["session_claude_mid"]);
+
+    const codexOnly = await harness.behavior.runCli([
+      "list",
+      "--backend",
+      "codex",
+      "--json",
+    ]);
+    expect(
+      JSON.parse(codexOnly.stdout).runs.map((r: { sessionId: string; source: string }) => [
+        r.sessionId,
+        r.source,
+      ]),
+    ).toEqual([
+      ["thr_native_newest", "provider"],
+      ["codex_cli_oldest", "cli"],
+    ]);
+
+    const textRes = await harness.behavior.runCli(["list"]);
+    expect(textRes.exitCode).toBe(0);
+    expect(textRes.stdout).toContain(
+      "2026-12-31T15:00:00.000Z  codex-cloud  thr_native_newest  [active]  Codex Cloud: api-tests  feat/api",
+    );
+    expect(textRes.stdout).toContain("claude  session_claude_mid");
+    expect(textRes.stdout).toContain("codex  codex_cli_oldest");
 
     await harness.lifecycle.dispose();
   });
