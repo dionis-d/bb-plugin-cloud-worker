@@ -298,6 +298,46 @@ describe("codex-cloud provider bridge", () => {
           "max",
         ]);
       }
+
+      harness.sendRequest(2, "model/list", {
+        selectedModel: "gpt-6.5-selected",
+        providerOptions: {
+          defaultModel: "gpt-6.3-astra",
+          defaultEffort: "xhigh",
+          extraModels: ["gpt-6.4-custom"],
+        },
+      });
+      const dynamicRes = await harness.waitForResponse(2);
+      expect(dynamicRes.error).toBeUndefined();
+      const dynamicResult = dynamicRes.result as {
+        models: AvailableModel[];
+        selectedOnlyModels: AvailableModel[];
+      };
+      expect(
+        dynamicResult.models.filter((m) => m.isDefault).map((m) => ({
+          id: m.id,
+          defaultReasoningEffort: m.defaultReasoningEffort,
+        })),
+      ).toEqual([{ id: "gpt-6.3-astra", defaultReasoningEffort: "xhigh" }]);
+      expect(dynamicResult.models.some((m) => m.id === "gpt-6.4-custom")).toBe(
+        true,
+      );
+      expect(dynamicResult.selectedOnlyModels).toEqual([
+        expect.objectContaining({
+          id: "gpt-6.5-selected",
+          model: "gpt-6.5-selected",
+          isDefault: false,
+        }),
+      ]);
+
+      harness.sendRequest(3, "model/list", {
+        selectedModel: "gpt-6.3-astra",
+      });
+      const existingSelected = await harness.waitForResponse(3);
+      expect(
+        (existingSelected.result as { selectedOnlyModels: AvailableModel[] })
+          .selectedOnlyModels,
+      ).toEqual([]);
     } finally {
       harness.restore();
     }
@@ -566,80 +606,109 @@ describe("codex-cloud provider bridge", () => {
     }
   });
 
-  it("settles turns as failed on non-zero exit and JSONL turn.failed events", async () => {
-    const spawnCodex: CodexStreamSpawner = (input) => {
-      const done = new Promise<CodexStreamExit>((resolve) => {
-        setTimeout(() => {
-          input.onStdoutLine(
-            JSON.stringify({
-              type: "turn.failed",
-              error: { message: "Quota exhausted" },
-            }),
-          );
-          resolve({ exitCode: 1, signal: null, stderr: "fatal error" });
-        }, 5);
-      });
-      return { done, kill: () => {} };
-    };
+  it("classifies turn failures into provider.error category and errorInfo", async () => {
+    const scenarios = [
+      {
+        threadId: "thr_rate_limit",
+        message:
+          "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:00 PM.",
+        expectedCategory: "rate-limit",
+        expectedStatus: 429,
+      },
+      {
+        threadId: "thr_unauth",
+        message: "401 Unauthorized: run codex login",
+        expectedCategory: "unauthorized",
+        expectedStatus: 401,
+      },
+      {
+        threadId: "thr_unknown",
+        message: "Unexpected internal crash",
+        expectedCategory: "unknown",
+        expectedStatus: null,
+      },
+    ];
 
-    const bridge = createCodexCloudBridge({ spawnCodex });
-    const harness = experimental_createBridgeJsonRpcTestHarness((line) =>
-      bridge.handleLine(line),
-    );
-    try {
-      harness.sendRequest(1, "thread/start", {
-        threadId: "thr_fail",
-        cwd: "/repo",
-        options: makeBaseOptions(),
-        instructionMode: "append",
-      });
-      const startRes = await harness.waitForResponse(1);
-      const providerThreadId = (
-        startRes.result as { providerThreadId: string }
-      ).providerThreadId;
+    for (const scenario of scenarios) {
+      const spawnCodex: CodexStreamSpawner = (input) => {
+        const done = new Promise<CodexStreamExit>((resolve) => {
+          setTimeout(() => {
+            input.onStdoutLine(
+              JSON.stringify({
+                type: "turn.failed",
+                error: { message: scenario.message },
+              }),
+            );
+            resolve({ exitCode: 1, signal: null, stderr: "fatal error" });
+          }, 5);
+        });
+        return { done, kill: () => {} };
+      };
 
-      harness.sendRequest(2, "turn/start", {
-        threadId: "thr_fail",
-        providerThreadId,
-        clientRequestId: "creq_23456789ae",
-        input: [{ type: "text", text: "Do work" }],
-        options: makeBaseOptions(),
-      });
-      const failTurnRes = await harness.waitForResponse(2);
-      expect(failTurnRes.error).toBeUndefined();
-
-      await waitForCondition(() =>
-        harness.messages.some(
-          (m) =>
-            m.method === "thread/delta" &&
-            (m.params as { deltas: { kind: string; status?: string }[] }).deltas.some(
-              (d) => d.kind === "turn.boundary" && d.status === "failed",
-            ),
-        ),
+      const bridge = createCodexCloudBridge({ spawnCodex });
+      const harness = experimental_createBridgeJsonRpcTestHarness((line) =>
+        bridge.handleLine(line),
       );
+      try {
+        harness.sendRequest(1, "thread/start", {
+          threadId: scenario.threadId,
+          cwd: "/repo",
+          options: makeBaseOptions(),
+          instructionMode: "append",
+        });
+        const startRes = await harness.waitForResponse(1);
+        const providerThreadId = (
+          startRes.result as { providerThreadId: string }
+        ).providerThreadId;
 
-      const allDeltas = harness.messages
-        .filter((m) => m.method === "thread/delta")
-        .flatMap(
-          (m) =>
-            (m.params as { deltas: Record<string, unknown>[] }).deltas,
+        harness.sendRequest(2, "turn/start", {
+          threadId: scenario.threadId,
+          providerThreadId,
+          clientRequestId: "creq_23456789ae",
+          input: [{ type: "text", text: "Do work" }],
+          options: makeBaseOptions(),
+        });
+        const failTurnRes = await harness.waitForResponse(2);
+        expect(failTurnRes.error).toBeUndefined();
+
+        await waitForCondition(() =>
+          harness.messages.some(
+            (m) =>
+              m.method === "thread/delta" &&
+              (m.params as { deltas: { kind: string; status?: string }[] }).deltas.some(
+                (d) => d.kind === "turn.boundary" && d.status === "failed",
+              ),
+          ),
         );
-      expect(allDeltas).toContainEqual(
-        expect.objectContaining({
-          kind: "provider.error",
-          category: "unknown",
-          message: expect.stringContaining("Quota exhausted"),
-        }),
-      );
-      expect(allDeltas).toContainEqual(
-        expect.objectContaining({
-          kind: "turn.boundary",
-          status: "failed",
-          error: { message: expect.stringContaining("Quota exhausted") },
-        }),
-      );
-    } finally {
-      harness.restore();
+
+        const allDeltas = harness.messages
+          .filter((m) => m.method === "thread/delta")
+          .flatMap(
+            (m) =>
+              (m.params as { deltas: Record<string, unknown>[] }).deltas,
+          );
+        expect(allDeltas).toContainEqual(
+          expect.objectContaining({
+            kind: "provider.error",
+            category: scenario.expectedCategory,
+            errorInfo: {
+              category: scenario.expectedCategory,
+              httpStatusCode: scenario.expectedStatus,
+              providerCode: null,
+            },
+            message: expect.stringContaining(scenario.message),
+          }),
+        );
+        expect(allDeltas).toContainEqual(
+          expect.objectContaining({
+            kind: "turn.boundary",
+            status: "failed",
+            error: { message: expect.stringContaining(scenario.message) },
+          }),
+        );
+      } finally {
+        harness.restore();
+      }
     }
   });
 

@@ -8,6 +8,7 @@ import {
   buildPollSchedule,
   buildRelayPrompt,
   buildTaskDocument,
+  classifyCodexError,
   evaluateConcurrencyLimit,
   isInteractivePrompt,
   parseCloudSessionOutput,
@@ -23,6 +24,12 @@ import {
   type CloudRun,
 } from "../src/cloud.ts";
 import { createCodexRunner, resolveCodexCommand } from "../src/codex.ts";
+import {
+  CODEX_CLOUD_FALLBACK_MODELS,
+  CODEX_CLOUD_MODELS,
+  buildCodexCloudFallbackModels,
+  buildCodexCloudModels,
+} from "../src/codex-models.ts";
 import { createGitInspector } from "../src/git.ts";
 import { getRun, listRuns, runKey, saveRun, type RunKvStore } from "../src/runs.ts";
 
@@ -433,6 +440,138 @@ describe("codex args and JSONL parser", () => {
       turnCompleted: false,
       error: "Rate limit exceeded",
     });
+  });
+});
+
+describe("classifyCodexError", () => {
+  it("classifies rate-limit and usage-limit failures with HTTP 429", () => {
+    expect(
+      classifyCodexError(
+        "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:00 PM.",
+      ),
+    ).toEqual({ category: "rate-limit", httpStatusCode: 429 });
+    expect(classifyCodexError("HTTP 429 Too Many Requests")).toEqual({
+      category: "rate-limit",
+      httpStatusCode: 429,
+    });
+    expect(classifyCodexError("Rate-limit reached; quota exhausted")).toEqual({
+      category: "rate-limit",
+      httpStatusCode: 429,
+    });
+  });
+
+  it("classifies auth, overload, connection, context-window, and unknown errors", () => {
+    expect(classifyCodexError("401 Unauthorized: run codex login")).toEqual({
+      category: "unauthorized",
+      httpStatusCode: 401,
+    });
+    expect(classifyCodexError("Not logged in. Please sign in.")).toEqual({
+      category: "unauthorized",
+      httpStatusCode: 401,
+    });
+    expect(classifyCodexError("Authentication token expired")).toEqual({
+      category: "unauthorized",
+      httpStatusCode: 401,
+    });
+
+    expect(classifyCodexError("503 Service Unavailable")).toEqual({
+      category: "overloaded",
+      httpStatusCode: 503,
+    });
+    expect(classifyCodexError("529 server overloaded, temporarily unavailable")).toEqual({
+      category: "overloaded",
+      httpStatusCode: 503,
+    });
+
+    expect(classifyCodexError("connect ECONNREFUSED 127.0.0.1:443")).toEqual({
+      category: "connection-failed",
+      httpStatusCode: null,
+    });
+    expect(classifyCodexError("fetch failed: socket hang up")).toEqual({
+      category: "connection-failed",
+      httpStatusCode: null,
+    });
+    expect(classifyCodexError("network error: ETIMEDOUT")).toEqual({
+      category: "connection-failed",
+      httpStatusCode: null,
+    });
+
+    expect(classifyCodexError("Maximum context length exceeded")).toEqual({
+      category: "context-window-exceeded",
+      httpStatusCode: null,
+    });
+    expect(classifyCodexError("Context window full: too many tokens")).toEqual({
+      category: "context-window-exceeded",
+      httpStatusCode: null,
+    });
+
+    expect(classifyCodexError("Unexpected internal failure")).toEqual({
+      category: "unknown",
+      httpStatusCode: null,
+    });
+  });
+});
+
+describe("buildCodexCloudModels", () => {
+  it("exposes the expanded built-in catalog by default", () => {
+    expect(CODEX_CLOUD_MODELS.map((m) => m.id)).toEqual([
+      "gpt-6.2-sol",
+      "gpt-6.3-astra",
+      "gpt-6.2-astra",
+      "gpt-6.1-terra",
+      "gpt-6.1-sol",
+      "gpt-6-astra",
+      "gpt-6-luna",
+    ]);
+    expect(CODEX_CLOUD_FALLBACK_MODELS.map((m) => m.id)).toEqual(
+      CODEX_CLOUD_MODELS.map((m) => m.id),
+    );
+    expect(CODEX_CLOUD_MODELS.filter((m) => m.isDefault).map((m) => m.id)).toEqual([
+      "gpt-6.2-sol",
+    ]);
+  });
+
+  it("supports custom default model, default effort, and extra model slugs while ignoring invalid entries", () => {
+    const models = buildCodexCloudModels({
+      defaultModel: "gpt-6.3-astra",
+      defaultEffort: "xhigh",
+      extraModels: ["gpt-6.4-custom", "gpt-6.3-astra", "bad model!", "   "],
+    });
+
+    expect(models.filter((m) => m.isDefault)).toHaveLength(1);
+    const defaultEntry = models.find((m) => m.isDefault);
+    expect(defaultEntry).toMatchObject({
+      id: "gpt-6.3-astra",
+      defaultReasoningEffort: "xhigh",
+    });
+    expect(models.find((m) => m.id === "gpt-6.4-custom")).toMatchObject({
+      id: "gpt-6.4-custom",
+      model: "gpt-6.4-custom",
+      displayName: "gpt-6.4-custom",
+      description: "Custom Codex Cloud model.",
+      isDefault: false,
+      defaultReasoningEffort: "medium",
+    });
+    expect(models.some((m) => m.id === "bad model!")).toBe(false);
+
+    const customDefaultFallback = buildCodexCloudFallbackModels({
+      defaultModel: "gpt-7-preview",
+      defaultEffort: "max",
+    });
+    expect(customDefaultFallback.filter((m) => m.isDefault)).toEqual([
+      expect.objectContaining({
+        id: "gpt-7-preview",
+        isDefault: true,
+        defaultReasoningEffort: "max",
+      }),
+    ]);
+
+    const invalidDefault = buildCodexCloudModels({
+      defaultModel: "invalid model",
+    });
+    expect(invalidDefault.filter((m) => m.isDefault).map((m) => m.id)).toEqual([
+      "gpt-6.2-sol",
+    ]);
   });
 });
 

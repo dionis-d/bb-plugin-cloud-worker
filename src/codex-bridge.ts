@@ -31,6 +31,7 @@ import {
   DEFAULT_CLOUD_WORKER_SETTINGS,
   buildCodexExecArgs,
   buildCodexResumeArgs,
+  classifyCodexError,
   validateEffort,
   validateEnvId,
   validateModel,
@@ -42,7 +43,10 @@ import {
   type CodexStreamHandle,
   type CodexStreamSpawner,
 } from "./codex.ts";
-import { CODEX_CLOUD_MODELS } from "./codex-models.ts";
+import {
+  buildCodexCloudModels,
+  createCustomCodexCloudModel,
+} from "./codex-models.ts";
 
 export interface CodexCloudBridgeDeps {
   spawnCodex?: CodexStreamSpawner;
@@ -272,7 +276,7 @@ export function createCodexCloudBridge(
 ): ProviderBridgeEntry {
   const spawnCodex = deps.spawnCodex ?? defaultCodexStreamSpawner;
   const probeHealth = deps.probeHealth ?? defaultProbeCodexHealth;
-  const listModels = deps.listModels ?? (() => CODEX_CLOUD_MODELS);
+  const listModelsOverride = deps.listModels;
   const randomId = deps.randomId ?? randomUUID;
   const io = createBridgeIo(
     deps.writeLine ? { write: deps.writeLine } : undefined,
@@ -389,9 +393,44 @@ export function createCodexCloudBridge(
           );
           return;
         }
+        const rawProviderOptions = isRecord(parsed.data.providerOptions)
+          ? parsed.data.providerOptions
+          : undefined;
+        const defaultModel =
+          typeof rawProviderOptions?.defaultModel === "string"
+            ? rawProviderOptions.defaultModel
+            : undefined;
+        const defaultEffort =
+          typeof rawProviderOptions?.defaultEffort === "string"
+            ? (rawProviderOptions.defaultEffort as EffortLevel)
+            : undefined;
+        const extraModels = Array.isArray(rawProviderOptions?.extraModels)
+          ? rawProviderOptions.extraModels.filter(
+              (entry): entry is string => typeof entry === "string",
+            )
+          : undefined;
+
+        const models = listModelsOverride
+          ? listModelsOverride()
+          : buildCodexCloudModels({
+              defaultModel,
+              defaultEffort,
+              extraModels,
+            });
+
+        const selectedOnlyModels: AvailableModel[] = [];
+        if (typeof parsed.data.selectedModel === "string") {
+          const trimmed = parsed.data.selectedModel.trim();
+          if (trimmed.length > 0 && !models.some((m) => m.id === trimmed)) {
+            try {
+              selectedOnlyModels.push(createCustomCodexCloudModel(trimmed));
+            } catch {}
+          }
+        }
+
         io.sendResult(request.id, {
-          models: listModels(),
-          selectedOnlyModels: [],
+          models,
+          selectedOnlyModels,
         });
         return;
       }
@@ -610,10 +649,16 @@ export function createCodexCloudBridge(
             session.activeTurn = null;
           }
           if (failureMessage !== null) {
+            const classified = classifyCodexError(failureMessage);
             emitDeltas(session.threadId, [
               {
                 kind: "provider.error",
-                category: "unknown",
+                category: classified.category,
+                errorInfo: {
+                  category: classified.category,
+                  httpStatusCode: classified.httpStatusCode,
+                  providerCode: null,
+                },
                 message: failureMessage,
                 providerTurnId,
               },

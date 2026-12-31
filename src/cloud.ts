@@ -85,6 +85,19 @@ export interface ParsedCodexOutput {
   error: string | null;
 }
 
+export type CloudProviderErrorCategory =
+  | "rate-limit"
+  | "unauthorized"
+  | "overloaded"
+  | "connection-failed"
+  | "context-window-exceeded"
+  | "unknown";
+
+export interface ClassifiedCodexError {
+  category: CloudProviderErrorCategory;
+  httpStatusCode: number | null;
+}
+
 export const MAX_TASK_DOCUMENT_CHARS = 30_000;
 
 const SESSION_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
@@ -100,6 +113,35 @@ const ANSI_PATTERN =
 const INTERACTIVE_PROMPT_PATTERN = /trust\s*this|\(y\/n\)|❯\s*\d\./i;
 const SHELL_PROMPT_PATTERN =
   /^(?:PS [A-Za-z]:\\.*>|[A-Za-z]:\\.*>|[^@\s]+@[^:\s]+:.*[$#]|[$#%>])$/;
+const CODEX_RATE_LIMIT_PATTERN =
+  /\b(?:rate[- ]?limit|usage[- ]?limit|quota|too many requests|try again at|429)\b/i;
+const CODEX_UNAUTHORIZED_PATTERN =
+  /\b(?:unauthorized|401|not logged in|authentication|sign[- ]?in|codex login|token expired)\b/i;
+const CODEX_OVERLOADED_PATTERN =
+  /\b(?:overloaded|503|529|service unavailable|temporarily unavailable)\b/i;
+const CODEX_CONNECTION_FAILED_PATTERN =
+  /\b(?:econnrefused|etimedout|enotfound|econnreset|fetch failed|network error|connection failed|socket hang up)\b/i;
+const CODEX_CONTEXT_WINDOW_PATTERN =
+  /\b(?:context window|context length|maximum context|too many tokens)\b/i;
+
+export function classifyCodexError(message: string): ClassifiedCodexError {
+  if (CODEX_RATE_LIMIT_PATTERN.test(message)) {
+    return { category: "rate-limit", httpStatusCode: 429 };
+  }
+  if (CODEX_UNAUTHORIZED_PATTERN.test(message)) {
+    return { category: "unauthorized", httpStatusCode: 401 };
+  }
+  if (CODEX_OVERLOADED_PATTERN.test(message)) {
+    return { category: "overloaded", httpStatusCode: 503 };
+  }
+  if (CODEX_CONNECTION_FAILED_PATTERN.test(message)) {
+    return { category: "connection-failed", httpStatusCode: null };
+  }
+  if (CODEX_CONTEXT_WINDOW_PATTERN.test(message)) {
+    return { category: "context-window-exceeded", httpStatusCode: null };
+  }
+  return { category: "unknown", httpStatusCode: null };
+}
 
 const COMMON_SAFETY_RULES = [
   "- Do not open, merge or close a pull request. Your coordinator does that.",
