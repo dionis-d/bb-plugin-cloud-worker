@@ -14,6 +14,7 @@ import {
   validateSessionName,
   type CloudRun,
 } from "../src/cloud.ts";
+import { createCodexRunner, resolveCodexCommand } from "../src/codex.ts";
 import { createGitInspector } from "../src/git.ts";
 import { getRun, listRuns, runKey, saveRun, type RunKvStore } from "../src/runs.ts";
 
@@ -353,5 +354,112 @@ describe("createGitInspector", () => {
     const state = await inspect("/repo");
     expect(state.pushedToRemote).toBe(false);
     expect(state.dirty).toBe(false);
+  });
+});
+
+describe("codex subprocess runner", () => {
+  it("resolves codex.cmd on Windows to node + sibling @openai/codex/bin/codex.js", () => {
+    const existing = new Set([
+      "C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd",
+      "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js",
+    ]);
+
+    const resolved = resolveCodexCommand({
+      platform: "win32",
+      env: { Path: "C:\\Windows\\System32;\"C:\\Users\\dev\\AppData\\Roaming\\npm\"" },
+      existsSync: (p) => existing.has(p),
+      execPath: "C:\\Program Files\\nodejs\\node.exe",
+    });
+
+    expect(resolved).toEqual({
+      command: "C:\\Program Files\\nodejs\\node.exe",
+      prefixArgs: [
+        "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js",
+      ],
+    });
+  });
+
+  it("prefers codex.exe over codex.cmd on Windows and falls back cleanly on POSIX", () => {
+    const existing = new Set([
+      "C:\\tools\\codex.exe",
+      "C:\\npm\\codex.cmd",
+      "C:\\npm\\node_modules\\@openai\\codex\\bin\\codex.js",
+    ]);
+
+    expect(
+      resolveCodexCommand({
+        platform: "win32",
+        env: { PATH: "C:\\npm;C:\\tools" },
+        existsSync: (p) => existing.has(p),
+      }),
+    ).toEqual({
+      command: "C:\\tools\\codex.exe",
+      prefixArgs: [],
+    });
+
+    expect(
+      resolveCodexCommand({
+        platform: "linux",
+        env: { PATH: "/usr/local/bin" },
+        existsSync: () => true,
+      }),
+    ).toEqual({
+      command: "codex",
+      prefixArgs: [],
+    });
+
+    expect(
+      resolveCodexCommand({
+        platform: "win32",
+        env: { PATH: "C:\\empty" },
+        existsSync: () => false,
+      }),
+    ).toEqual({
+      command: "codex",
+      prefixArgs: [],
+    });
+  });
+
+  it("pipes stdin with EOF, captures stdout/stderr, and enforces abort and timeout", async () => {
+    const nodeRunner = createCodexRunner(() => ({
+      command: process.execPath,
+      prefixArgs: [],
+    }));
+
+    const res = await nodeRunner({
+      args: [
+        "-e",
+        "let s=''; process.stdin.on('data', d => s += d); process.stdin.on('end', () => { process.stdout.write('ECHO:' + s); process.stderr.write('WARN'); });",
+      ],
+      stdinText: "hello-codex",
+      cwd: process.cwd(),
+      timeoutMs: 10_000,
+    });
+
+    expect(res).toEqual({
+      stdout: "ECHO:hello-codex",
+      stderr: "WARN",
+      exitCode: 0,
+    });
+
+    const controller = new AbortController();
+    const abortedPromise = nodeRunner({
+      args: ["-e", "setTimeout(() => {}, 10000)"],
+      stdinText: "",
+      cwd: process.cwd(),
+      signal: controller.signal,
+      timeoutMs: 10_000,
+    });
+    setTimeout(() => controller.abort(), 50);
+    await expect(abortedPromise).rejects.toMatchObject({ name: "AbortError" });
+
+    await expect(
+      nodeRunner({
+        args: ["-e", "setTimeout(() => {}, 10000)"],
+        stdinText: "",
+        cwd: process.cwd(),
+        timeoutMs: 80,
+      }),
+    ).rejects.toMatchObject({ name: "TimeoutError" });
   });
 });
