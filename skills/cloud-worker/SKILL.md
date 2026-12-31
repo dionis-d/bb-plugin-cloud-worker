@@ -60,7 +60,7 @@ Override a single CLI run with `--backend <claude|codex>`, `--model <model>`, `-
    - **Direct native `codex-cloud` thread**: open a Codex Cloud thread in the BB UI provider picker, or spawn one directly via `bb thread spawn` when you manage the prompt yourself:
 
      ```bash
-     bb thread spawn --parent-self --provider codex-cloud --model gpt-6.2-sol --reasoning medium --prompt "<task>"
+     bb thread spawn --parent-self --provider codex-cloud --model gpt-6.2-sol --reasoning-level medium --prompt "<task>"
      ```
 
    - **Scriptable CLI launch (`start`)**: run directly from the current thread without spawning a child thread (also supports one-off `--env <envId>` overrides on Codex Cloud).

@@ -1,4 +1,4 @@
-Run heavy checks and isolated implementation work in Anthropic's Claude Cloud or OpenAI's Codex Cloud from any BB thread — either through the native `codex-cloud` BB provider or through `bb cloud-worker` commands — while keeping settings, safety rules, and run history in one place.
+Run heavy checks and isolated implementation work in Anthropic's Claude Cloud or OpenAI's Codex Cloud from any BB thread (either through the native `codex-cloud` BB provider or through `bb cloud-worker` commands) while keeping settings, safety rules, and run history in one place.
 
 ## What you get
 

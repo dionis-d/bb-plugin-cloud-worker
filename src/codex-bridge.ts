@@ -675,11 +675,13 @@ export function createCodexCloudBridge(
                     emitDeltas(session.threadId, [
                       {
                         kind: "item.open",
+                        providerTurnId,
                         key: { providerItemId },
                         item: { type: "agentMessage", text: "" },
                       },
                       {
                         kind: "item.close",
+                        providerTurnId,
                         key: { providerItemId },
                         status: "completed",
                         item: {

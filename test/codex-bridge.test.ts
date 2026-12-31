@@ -7,6 +7,7 @@ import {
   type ProviderHealthResult,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import {
+  experimental_assembleCapturedThreadEvents,
   experimental_captureBridgeJsonRpcOutput,
   experimental_createBridgeJsonRpcTestHarness,
   experimental_formatConformanceReport,
@@ -530,6 +531,31 @@ describe("codex-cloud provider bridge", () => {
         "--json",
         "550e8400-e29b-41d4-a716-446655440000",
         "-",
+      ]);
+
+      const assembled = experimental_assembleCapturedThreadEvents(
+        harness.messages.flatMap((m) =>
+          typeof m.method === "string"
+            ? [{ jsonrpc: m.jsonrpc, method: m.method, params: m.params }]
+            : [],
+        ),
+        "codex-cloud",
+      );
+      const completedMessages = assembled
+        .filter(
+          (
+            event,
+          ): event is Extract<typeof event, { type: "item/completed" }> =>
+            event.type === "item/completed" &&
+            event.item.type === "agentMessage",
+        )
+        .map((event) =>
+          event.item.type === "agentMessage" ? event.item.text : "",
+        );
+      expect(completedMessages).toEqual([
+        "Initial answer",
+        "Follow-up answer",
+        "Follow-up answer",
       ]);
     } finally {
       harness.restore();

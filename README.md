@@ -6,7 +6,7 @@ BB plugin that provides a native `codex-cloud` agent provider (`codex exec --clo
 
 Cloud Worker registers `codex-cloud` ("Codex Cloud") as a first-class BB provider backed by `host.ts`:
 
-- **BB UI & CLI:** Pick **Codex Cloud** in the new-thread provider picker or spawn directly with `bb thread spawn --parent-self --provider codex-cloud --model gpt-6.2-sol --reasoning medium --prompt "..."`.
+- **BB UI & CLI:** Pick **Codex Cloud** in the new-thread provider picker or spawn directly with `bb thread spawn --parent-self --provider codex-cloud --model gpt-6.2-sol --reasoning-level medium --prompt "..."`.
 - **Native multi-turn follow-ups:** Turn 1 runs `codex exec --cloud --json` and updates the thread identity to the returned Codex session UUID; replies in the UI or via `bb thread tell <threadId>` automatically run `codex exec resume --cloud --json <sessionId>`.
 - **Curated models:** `gpt-6.2-sol` (default, `medium`), `gpt-6.3-astra` (`high`), `gpt-6.2-astra` (`high`), `gpt-6.1-sol` (`medium`), and `gpt-6-luna` (`low`), each supporting `low`, `medium`, `high`, `xhigh`, and `max` reasoning effort.
 - **Health check:** Reports `ready`, `unauthenticated`, or `not_installed` using local `codex --version` and `codex login status` probes.
