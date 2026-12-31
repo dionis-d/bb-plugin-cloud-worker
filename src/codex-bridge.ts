@@ -589,6 +589,8 @@ export function createCodexCloudBridge(
         io.sendResult(request.id, { threadId: session.threadId });
 
         let codexError: string | null = null;
+        let sawTurnCompleted = false;
+        let sawAgentMessage = false;
         const activeTurn: ActiveTurnState = {
           providerTurnId,
           handle: null,
@@ -674,6 +676,7 @@ export function createCodexCloudBridge(
                     parsedLine.item.type === "agent_message" &&
                     typeof parsedLine.item.text === "string"
                   ) {
+                    sawAgentMessage = true;
                     const providerItemId = `${providerTurnId}:msg_${++session.itemCounter}`;
                     emitDeltas(session.threadId, [
                       {
@@ -694,6 +697,10 @@ export function createCodexCloudBridge(
                       },
                     ]);
                   }
+                  break;
+                }
+                case "turn.completed": {
+                  sawTurnCompleted = true;
                   break;
                 }
                 case "error":
@@ -736,6 +743,15 @@ export function createCodexCloudBridge(
             settleTurn(
               detail ||
                 `Codex Cloud exited with code ${exit.exitCode ?? "unknown"}`,
+            );
+            return;
+          }
+          if (!sawTurnCompleted && !sawAgentMessage) {
+            const stderrTail = exit.stderr.trim().slice(-ERROR_TAIL_CHARS);
+            settleTurn(
+              stderrTail
+                ? `Codex Cloud exited without producing a turn completion:\n${stderrTail}`
+                : "Codex Cloud exited without producing a turn completion or response.",
             );
             return;
           }

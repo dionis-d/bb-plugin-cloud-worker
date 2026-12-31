@@ -47,6 +47,28 @@ export interface ResolvedCodexCommand {
 
 const MAX_STREAM_STDERR_CHARS = 32_768;
 
+function resolveWindowsNodeCommand(
+  codexDir: string,
+  pathDirs: readonly string[],
+  exists: (targetPath: string) => boolean,
+  execPath: string,
+): string {
+  const siblingNode = path.win32.join(codexDir, "node.exe");
+  if (exists(siblingNode)) {
+    return siblingNode;
+  }
+  for (const dir of pathDirs) {
+    const candidate = path.win32.join(dir, "node.exe");
+    if (exists(candidate)) {
+      return candidate;
+    }
+  }
+  if (path.win32.basename(execPath).toLowerCase() === "node.exe") {
+    return execPath;
+  }
+  return "node";
+}
+
 export function resolveCodexCommand(options?: {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
@@ -89,7 +111,10 @@ export function resolveCodexCommand(options?: {
         "codex.js",
       );
       if (exists(codexJsPath)) {
-        return { command: execPath, prefixArgs: [codexJsPath] };
+        return {
+          command: resolveWindowsNodeCommand(dir, dirs, exists, execPath),
+          prefixArgs: [codexJsPath],
+        };
       }
     }
   }

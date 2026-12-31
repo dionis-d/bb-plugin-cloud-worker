@@ -785,6 +785,27 @@ describe("codex subprocess runner", () => {
         "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js",
       ],
     });
+
+    const electronExisting = new Set([
+      "C:\\Program Files\\nodejs\\node.exe",
+      "C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd",
+      "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js",
+    ]);
+    expect(
+      resolveCodexCommand({
+        platform: "win32",
+        env: {
+          Path: "C:\\Program Files\\nodejs;C:\\Users\\dev\\AppData\\Roaming\\npm",
+        },
+        existsSync: (p) => electronExisting.has(p),
+        execPath: "C:\\Users\\dev\\AppData\\Local\\Programs\\bb\\bb.exe",
+      }),
+    ).toEqual({
+      command: "C:\\Program Files\\nodejs\\node.exe",
+      prefixArgs: [
+        "C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js",
+      ],
+    });
   });
 
   it("prefers codex.exe over codex.cmd on Windows and falls back cleanly on POSIX", () => {

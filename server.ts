@@ -1227,10 +1227,32 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                   throw toInvalidValueError(error);
                 }
 
+                const repoPath = normalizeRepoPath(gitState.repoRoot, platform);
+                const parentEnvPath = parentEnv?.path
+                  ? normalizeRepoPath(parentEnv.path, platform)
+                  : null;
+                const sameAsParentEnv =
+                  parentEnvPath !== null &&
+                  (platform === "win32"
+                    ? parentEnvPath.toLowerCase() === repoPath.toLowerCase()
+                    : parentEnvPath === repoPath);
+                const targetHostId = await resolveTargetHostId();
+                const codexEnvironment =
+                  options.cwd && !sameAsParentEnv && targetHostId
+                    ? ({
+                        type: "host",
+                        hostId: targetHostId,
+                        workspace: {
+                          type: "unmanaged",
+                          path: repoPath,
+                        },
+                      } as const)
+                    : environment;
+
                 const title = `Codex Cloud: ${name}`;
                 const spawnArgs = {
                   projectId: parentThread.projectId,
-                  environment,
+                  environment: codexEnvironment,
                   providerId: "codex-cloud",
                   model: resolved.model,
                   reasoningLevel: resolved.effort,
@@ -1260,7 +1282,6 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                   return { exitCode: 0, stdout };
                 }
 
-                const targetHostId = await resolveTargetHostId();
                 await assertWithinConcurrencyLimit(bb, targetHostId, ctx.signal);
 
                 const spawned = await bb.sdk.threads.spawn(spawnArgs);

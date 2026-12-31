@@ -724,4 +724,49 @@ describe("codex-cloud provider bridge", () => {
       harness.restore();
     }
   });
+
+  it("fails the turn when codex exits 0 with no turn.completed or agent_message", async () => {
+    const spawnCodex: CodexStreamSpawner = () => ({
+      done: Promise.resolve({ exitCode: 0, signal: null, stderr: "" }),
+      kill: () => {},
+    });
+
+    const bridge = createCodexCloudBridge({ spawnCodex });
+    const harness = experimental_createBridgeJsonRpcTestHarness((line) =>
+      bridge.handleLine(line),
+    );
+    try {
+      harness.sendRequest(1, "thread/start", {
+        threadId: "thr_silent",
+        cwd: "/repo",
+        options: makeBaseOptions(),
+        instructionMode: "append",
+      });
+      const startRes = await harness.waitForResponse(1);
+      const providerThreadId = (
+        startRes.result as { providerThreadId: string }
+      ).providerThreadId;
+
+      harness.sendRequest(2, "turn/start", {
+        threadId: "thr_silent",
+        providerThreadId,
+        clientRequestId: "creq_23456789ah",
+        input: [{ type: "text", text: "Hello" }],
+        options: makeBaseOptions(),
+      });
+      expect((await harness.waitForResponse(2)).error).toBeUndefined();
+
+      await waitForCondition(() =>
+        harness.messages.some(
+          (m) =>
+            m.method === "thread/delta" &&
+            (m.params as { deltas: { kind: string; status?: string }[] }).deltas.some(
+              (d) => d.kind === "turn.boundary" && d.status === "failed",
+            ),
+        ),
+      );
+    } finally {
+      harness.restore();
+    }
+  });
 });
