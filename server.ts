@@ -9,30 +9,48 @@ import {
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
+  CLOUD_BACKENDS,
   DEFAULT_CLOUD_WORKER_SETTINGS,
   EFFORT_LEVELS,
   TASK_TIERS,
   buildCloudCommand,
+  buildCodexExecArgs,
+  buildCodexResumeArgs,
   buildRelayPrompt,
   buildTaskDocument,
   isInteractivePrompt,
   parseCloudSessionOutput,
+  parseCodexJsonlOutput,
+  permissionModeForRelayProvider,
   resolveExecution,
+  validateBackend,
   validateBranch,
   validateEffort,
+  validateEnvId,
   validateModel,
+  validateRelayProvider,
+  validateSessionId,
   validateSessionName,
+  type CloudBackend,
   type CloudRun,
   type CloudWorkerSettings,
   type EffortLevel,
+  type ParsedCodexOutput,
+  type RelayProvider,
   type TaskMode,
   type TaskTier,
 } from "./src/cloud.ts";
+import {
+  defaultCodexRunner,
+  type CodexExecInput,
+  type CodexRunner,
+} from "./src/codex.ts";
 import { createGitInspector, type GitInspector } from "./src/git.ts";
 import { listRuns, saveRun } from "./src/runs.ts";
 
 export interface CloudWorkerPluginDeps {
   git?: GitInspector;
+  codex?: CodexRunner;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   platform?: NodeJS.Platform;
   tempDir?: () => string;
@@ -45,6 +63,40 @@ const DEFAULT_POLL_ATTEMPTS = 45;
 const DEFAULT_POLL_DELAY_MS = 2_000;
 const TERMINAL_TAIL_BYTES = 8_192;
 const ERROR_OUTPUT_TAIL_CHARS = 1_500;
+
+const backendSettingSchema = z.string().superRefine((value, ctx) => {
+  try {
+    validateBackend(value);
+  } catch (error) {
+    ctx.addIssue({
+      code: "custom",
+      message: error instanceof Error ? error.message : "Invalid backend",
+    });
+  }
+});
+
+const relayProviderSettingSchema = z.string().superRefine((value, ctx) => {
+  try {
+    validateRelayProvider(value);
+  } catch (error) {
+    ctx.addIssue({
+      code: "custom",
+      message:
+        error instanceof Error ? error.message : "Invalid relay provider",
+    });
+  }
+});
+
+const envIdSettingSchema = z.string().superRefine((value, ctx) => {
+  try {
+    validateEnvId(value);
+  } catch (error) {
+    ctx.addIssue({
+      code: "custom",
+      message: error instanceof Error ? error.message : "Invalid env id",
+    });
+  }
+});
 
 const modelSettingSchema = z.string().superRefine((value, ctx) => {
   try {
@@ -67,6 +119,17 @@ const effortSettingSchema = z.string().superRefine((value, ctx) => {
     });
   }
 });
+
+const BACKEND_OPTION_LABELS: Record<CloudBackend, string> = {
+  claude: "Claude Cloud",
+  codex: "Codex Cloud",
+};
+
+const RELAY_PROVIDER_OPTION_LABELS: Record<RelayProvider, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  "antigravity-cli": "Antigravity CLI",
+};
 
 const EFFORT_OPTION_LABELS: Record<EffortLevel, string> = {
   low: "Low",
@@ -133,6 +196,64 @@ function resolvePathForPlatform(
     : pathApi.resolve(baseDir, targetPath);
 }
 
+async function readHostTextFile(
+  bb: BbPluginApi,
+  hostId: string,
+  filePath: string,
+  signal: AbortSignal | undefined,
+): Promise<string> {
+  const file = await bb.sdk.files.read({
+    hostId,
+    path: filePath,
+    signal,
+  });
+  return file.contentEncoding === "base64"
+    ? Buffer.from(file.content, "base64").toString("utf8")
+    : file.content;
+}
+
+async function runCodexAndParse(
+  codexRunner: CodexRunner,
+  input: CodexExecInput,
+): Promise<{ parsed: ParsedCodexOutput; stdout: string; stderr: string }> {
+  let execResult;
+  try {
+    execResult = await codexRunner(input);
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new PluginCliError("codex cloud run cancelled", {
+        code: "aborted",
+      });
+    }
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new PluginCliError(error.message, { code: "timeout" });
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    throw new PluginCliError(`failed to execute codex CLI: ${message}`, {
+      code: "codex_failed",
+    });
+  }
+
+  const parsed = parseCodexJsonlOutput(execResult.stdout);
+  if (execResult.exitCode !== 0 || parsed.error) {
+    const detail = [
+      parsed.error,
+      execResult.stderr.trim().slice(-ERROR_OUTPUT_TAIL_CHARS),
+      !parsed.error && !execResult.stderr.trim()
+        ? execResult.stdout.trim().slice(-ERROR_OUTPUT_TAIL_CHARS)
+        : "",
+    ]
+      .filter((part): part is string => Boolean(part && part.length > 0))
+      .join("\n");
+    throw new PluginCliError(
+      `codex cloud execution failed (exit ${execResult.exitCode})${detail ? `:\n${detail}` : ""}`,
+      { code: "codex_failed" },
+    );
+  }
+
+  return { parsed, stdout: execResult.stdout, stderr: execResult.stderr };
+}
+
 async function resolveInvokingContext(
   bb: BbPluginApi,
   threadId: string | undefined,
@@ -177,12 +298,21 @@ async function resolveInvokingContext(
 
 function formatConfigText(config: CloudWorkerSettings): string {
   return [
+    `defaultBackend: ${config.defaultBackend}`,
     `standardModel: ${config.standardModel}`,
     `standardEffort: ${config.standardEffort}`,
     `heavyModel: ${config.heavyModel}`,
     `heavyEffort: ${config.heavyEffort}`,
     `relayModel: ${config.relayModel}`,
     `relayEffort: ${config.relayEffort}`,
+    `codexStandardModel: ${config.codexStandardModel}`,
+    `codexStandardEffort: ${config.codexStandardEffort}`,
+    `codexHeavyModel: ${config.codexHeavyModel}`,
+    `codexHeavyEffort: ${config.codexHeavyEffort}`,
+    `codexEnvId: ${config.codexEnvId || "(none)"}`,
+    `codexRelayProvider: ${config.codexRelayProvider}`,
+    `codexRelayModel: ${config.codexRelayModel}`,
+    `codexRelayEffort: ${config.codexRelayEffort}`,
     `pollIntervalSeconds: ${config.pollIntervalSeconds}`,
     `timeoutMinutes: ${config.timeoutMinutes}`,
     `extraRules: ${config.extraRules ? JSON.stringify(config.extraRules) : "(none)"}`,
@@ -196,13 +326,18 @@ function formatRunsText(runs: CloudRun[]): string {
   return runs
     .map((run) => {
       const target = run.branch ?? "read-only";
-      return `${run.startedAt}  ${run.sessionId}  ${run.name}  ${run.tier}/${run.model}/${run.effort}  ${target}  ${run.url}`;
+      const extras = [run.envId ? `env=${run.envId}` : null, run.url].filter(
+        (part): part is string => Boolean(part),
+      );
+      const suffix = extras.length > 0 ? `  ${extras.join("  ")}` : "";
+      return `${run.startedAt}  ${run.backend}  ${run.sessionId}  ${run.name}  ${run.tier}/${run.model}/${run.effort}  ${target}${suffix}`;
     })
     .join("\n");
 }
 
 export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
   const inspectGit = deps.git ?? createGitInspector();
+  const codexRunner = deps.codex ?? defaultCodexRunner;
   const sleep = deps.sleep ?? defaultSleep;
   const platform = deps.platform ?? process.platform;
   const getTempDir = deps.tempDir ?? tmpdir;
@@ -212,6 +347,16 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
 
   return async function plugin(bb: BbPluginApi): Promise<void> {
     const settings = bb.settings.define({
+      defaultBackend: {
+        type: "select",
+        label: "Default cloud backend",
+        description:
+          "Cloud backend used when --backend is not specified (`claude` or `codex`).",
+        options: [...CLOUD_BACKENDS],
+        experimental_optionLabels: BACKEND_OPTION_LABELS,
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.defaultBackend,
+        experimental_schema: backendSettingSchema,
+      },
       standardModel: {
         type: "string",
         label: "Standard model",
@@ -223,7 +368,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       standardEffort: {
         type: "select",
         label: "Standard effort",
-        description: "Default reasoning effort for standard tasks.",
+        description: "Default reasoning effort for standard Claude tasks.",
         options: [...EFFORT_LEVELS],
         experimental_optionLabels: EFFORT_OPTION_LABELS,
         default: DEFAULT_CLOUD_WORKER_SETTINGS.standardEffort,
@@ -240,7 +385,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       heavyEffort: {
         type: "select",
         label: "Heavy effort",
-        description: "Default reasoning effort for heavy tasks.",
+        description: "Default reasoning effort for heavy Claude tasks.",
         options: [...EFFORT_LEVELS],
         experimental_optionLabels: EFFORT_OPTION_LABELS,
         default: DEFAULT_CLOUD_WORKER_SETTINGS.heavyEffort,
@@ -250,23 +395,93 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
         type: "string",
         label: "Relay child model",
         description:
-          "Claude Code model for relay child threads started by `bb cloud-worker spawn`.",
+          "Claude Code model for Claude Cloud relay child threads started by `bb cloud-worker spawn`.",
         default: DEFAULT_CLOUD_WORKER_SETTINGS.relayModel,
         experimental_schema: modelSettingSchema,
       },
       relayEffort: {
         type: "select",
         label: "Relay child effort",
-        description: "Reasoning effort for relay child threads.",
+        description: "Reasoning effort for Claude Cloud relay child threads.",
         options: [...EFFORT_LEVELS],
         experimental_optionLabels: EFFORT_OPTION_LABELS,
         default: DEFAULT_CLOUD_WORKER_SETTINGS.relayEffort,
         experimental_schema: effortSettingSchema,
       },
+      codexStandardModel: {
+        type: "string",
+        label: "Codex standard model",
+        description:
+          "Default Codex Cloud model for standard tasks (lint, tests, builds, straightforward fixes).",
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexStandardModel,
+        experimental_schema: modelSettingSchema,
+      },
+      codexStandardEffort: {
+        type: "select",
+        label: "Codex standard effort",
+        description: "Default reasoning effort for standard Codex Cloud tasks.",
+        options: [...EFFORT_LEVELS],
+        experimental_optionLabels: EFFORT_OPTION_LABELS,
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexStandardEffort,
+        experimental_schema: effortSettingSchema,
+      },
+      codexHeavyModel: {
+        type: "string",
+        label: "Codex heavy model",
+        description:
+          "Default Codex Cloud model for heavy tasks (complex debugging, multi-file refactors, architecture).",
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexHeavyModel,
+        experimental_schema: modelSettingSchema,
+      },
+      codexHeavyEffort: {
+        type: "select",
+        label: "Codex heavy effort",
+        description: "Default reasoning effort for heavy Codex Cloud tasks.",
+        options: [...EFFORT_LEVELS],
+        experimental_optionLabels: EFFORT_OPTION_LABELS,
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexHeavyEffort,
+        experimental_schema: effortSettingSchema,
+      },
+      codexEnvId: {
+        type: "string",
+        label: "Codex Cloud environment ID",
+        description:
+          "Optional default Codex Cloud environment ID passed via --env (leave blank to let Codex choose).",
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexEnvId,
+        experimental_schema: envIdSettingSchema,
+      },
+      codexRelayProvider: {
+        type: "select",
+        label: "Codex relay child provider",
+        description:
+          "BB provider for Codex Cloud relay child threads started by `bb cloud-worker spawn --backend codex`.",
+        options: ["codex", "antigravity-cli", "claude-code"],
+        experimental_optionLabels: RELAY_PROVIDER_OPTION_LABELS,
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexRelayProvider,
+        experimental_schema: relayProviderSettingSchema,
+      },
+      codexRelayModel: {
+        type: "string",
+        label: "Codex relay child model",
+        description:
+          "Model for Codex Cloud relay child threads started by `bb cloud-worker spawn --backend codex`.",
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexRelayModel,
+        experimental_schema: modelSettingSchema,
+      },
+      codexRelayEffort: {
+        type: "select",
+        label: "Codex relay child effort",
+        description: "Reasoning effort for Codex Cloud relay child threads.",
+        options: [...EFFORT_LEVELS],
+        experimental_optionLabels: EFFORT_OPTION_LABELS,
+        default: DEFAULT_CLOUD_WORKER_SETTINGS.codexRelayEffort,
+        experimental_schema: effortSettingSchema,
+      },
       pollIntervalSeconds: {
         type: "number",
         label: "Poll interval (seconds)",
-        description: "Seconds between event polls in relay child threads (15 to 600).",
+        description:
+          "Seconds between event polls in Claude relay child threads (15 to 600).",
         default: DEFAULT_CLOUD_WORKER_SETTINGS.pollIntervalSeconds,
         experimental_schema: z
           .number()
@@ -277,7 +492,8 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
       timeoutMinutes: {
         type: "number",
         label: "Timeout (minutes)",
-        description: "Maximum minutes a relay child waits before stopping (1 to 360).",
+        description:
+          "Maximum minutes a relay child or Codex Cloud run waits before stopping (1 to 360).",
         default: DEFAULT_CLOUD_WORKER_SETTINGS.timeoutMinutes,
         experimental_schema: z
           .number()
@@ -301,12 +517,21 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
     async function readSettings(): Promise<CloudWorkerSettings> {
       const raw = await settings.get();
       return {
+        defaultBackend: validateBackend(raw.defaultBackend),
         standardModel: raw.standardModel,
         standardEffort: validateEffort(raw.standardEffort),
         heavyModel: raw.heavyModel,
         heavyEffort: validateEffort(raw.heavyEffort),
         relayModel: raw.relayModel,
         relayEffort: validateEffort(raw.relayEffort),
+        codexStandardModel: raw.codexStandardModel,
+        codexStandardEffort: validateEffort(raw.codexStandardEffort),
+        codexHeavyModel: raw.codexHeavyModel,
+        codexHeavyEffort: validateEffort(raw.codexHeavyEffort),
+        codexEnvId: validateEnvId(raw.codexEnvId),
+        codexRelayProvider: validateRelayProvider(raw.codexRelayProvider),
+        codexRelayModel: raw.codexRelayModel,
+        codexRelayEffort: validateEffort(raw.codexRelayEffort),
         pollIntervalSeconds: raw.pollIntervalSeconds,
         timeoutMinutes: raw.timeoutMinutes,
         extraRules: raw.extraRules,
@@ -316,7 +541,8 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
     bb.cli.register(
       defineCli({
         name: "cloud-worker",
-        summary: "Configure and run Claude Cloud worker sessions and relay child threads",
+        summary:
+          "Configure and run Claude Cloud and Codex Cloud worker sessions and relay child threads",
         commands: {
           config: cliCommand({
             summary: "Show the current effective Cloud Worker settings",
@@ -336,7 +562,8 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
           }),
 
           start: cliCommand({
-            summary: "Start a Claude Cloud session directly in a BB terminal",
+            summary:
+              "Start a Claude Cloud or Codex Cloud session directly",
             options: {
               "task-file": {
                 type: "string",
@@ -358,6 +585,17 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 description:
                   "Run without changing, committing, or pushing any branch.",
               },
+              backend: {
+                type: "enum",
+                values: CLOUD_BACKENDS,
+                description:
+                  "Cloud backend (`claude` or `codex`, defaults to configured defaultBackend).",
+              },
+              env: {
+                type: "string",
+                description:
+                  "Codex Cloud environment ID (supported only with --backend codex).",
+              },
               tier: {
                 type: "enum",
                 values: TASK_TIERS,
@@ -366,7 +604,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
               },
               model: {
                 type: "string",
-                description: "Override the tier default Claude model.",
+                description: "Override the tier default model.",
               },
               effort: {
                 type: "enum",
@@ -381,7 +619,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
               "dry-run": {
                 type: "boolean",
                 description:
-                  "Preview resolved task and command without creating a terminal or saving a run.",
+                  "Preview resolved task and command without launching a session or saving a run.",
               },
               json: {
                 type: "boolean",
@@ -404,9 +642,11 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
               try {
                 name = validateSessionName(options.name);
                 resolved = resolveExecution(currentSettings, {
+                  backend: options.backend as CloudBackend | undefined,
                   tier: options.tier as TaskTier,
                   model: options.model,
                   effort: options.effort as EffortLevel | undefined,
+                  envId: options.env,
                 });
               } catch (error) {
                 throw toInvalidValueError(error);
@@ -428,15 +668,12 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 platform,
               );
 
-              const file = await bb.sdk.files.read({
+              const taskBody = await readHostTextFile(
+                bb,
                 hostId,
-                path: resolvedTaskPath,
-                signal: ctx.signal,
-              });
-              const taskBody =
-                file.contentEncoding === "base64"
-                  ? Buffer.from(file.content, "base64").toString("utf8")
-                  : file.content;
+                resolvedTaskPath,
+                ctx.signal,
+              );
 
               const gitState = await inspectGit(targetCwd, ctx.signal);
               if (!gitState.pushedToRemote) {
@@ -444,7 +681,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                   `commit ${gitState.commit} is not on any remote branch`,
                   {
                     code: "unpushed_commit",
-                    hint: "Push the current commit first: the cloud session clones from GitHub.",
+                    hint: "Push the current commit first: the cloud session clones from the remote repository.",
                   },
                 );
               }
@@ -453,14 +690,103 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
               const pathApi = platform === "win32" ? path.win32 : path.posix;
 
               let taskDocument: string;
-              let tempTaskPath: string;
-              let command: string;
               try {
                 taskDocument = buildTaskDocument({
                   mode,
                   taskBody,
                   extraRules: currentSettings.extraRules,
+                  backend: resolved.backend,
+                  commit: gitState.commit,
                 });
+              } catch (error) {
+                throw toInvalidValueError(error);
+              }
+
+              if (resolved.backend === "codex") {
+                const args = buildCodexExecArgs({
+                  cwd: repoPath,
+                  model: resolved.model,
+                  effort: resolved.effort,
+                  envId: resolved.envId,
+                });
+
+                if (options["dry-run"]) {
+                  const payload = {
+                    dryRun: true,
+                    backend: "codex" as const,
+                    cwd: repoPath,
+                    commit: gitState.commit,
+                    dirty: gitState.dirty,
+                    tier: resolved.tier,
+                    model: resolved.model,
+                    effort: resolved.effort,
+                    envId: resolved.envId,
+                    branch: mode.kind === "branch" ? mode.branch : null,
+                    args,
+                    task: taskDocument,
+                  };
+                  const stdout = options.json
+                    ? `${JSON.stringify(payload, null, 2)}\n`
+                    : `Dry run (codex ${resolved.tier}: ${resolved.model} / ${resolved.effort})\nArgs: codex ${args.join(" ")}\n`;
+                  return { exitCode: 0, stdout };
+                }
+
+                const { parsed, stdout: rawStdout, stderr: rawStderr } =
+                  await runCodexAndParse(codexRunner, {
+                    args,
+                    stdinText: taskDocument,
+                    cwd: repoPath,
+                    signal: ctx.signal,
+                    timeoutMs: currentSettings.timeoutMinutes * 60_000,
+                  });
+
+                if (!parsed.sessionId) {
+                  const detail = (rawStderr.trim() || rawStdout.trim()).slice(
+                    -ERROR_OUTPUT_TAIL_CHARS,
+                  );
+                  throw new PluginCliError(
+                    `no Codex Cloud thread id was returned.${detail ? ` Output:\n${detail}` : ""}`,
+                    { code: "session_not_created" },
+                  );
+                }
+
+                const run: CloudRun = {
+                  sessionId: parsed.sessionId,
+                  backend: "codex",
+                  url: null,
+                  envId: resolved.envId,
+                  name,
+                  repoPath,
+                  commit: gitState.commit,
+                  branch: mode.kind === "branch" ? mode.branch : null,
+                  tier: resolved.tier,
+                  model: resolved.model,
+                  effort: resolved.effort,
+                  parentThreadId,
+                  relayThreadId,
+                  startedAt: now().toISOString(),
+                };
+
+                await saveRun(bb.storage.kv, run);
+
+                const resultPayload = {
+                  ...run,
+                  finalMessage: parsed.finalMessage,
+                  turnCompleted: parsed.turnCompleted,
+                  uncommittedChangesNotSent: gitState.dirty,
+                };
+                const header = `Completed Codex Cloud run ${run.sessionId} (${run.tier}: ${run.model} / ${run.effort})`;
+                const stdout = options.json
+                  ? `${JSON.stringify(resultPayload, null, 2)}\n`
+                  : parsed.finalMessage
+                    ? `${header}\n\n${parsed.finalMessage}\n`
+                    : `${header}\n`;
+                return { exitCode: 0, stdout };
+              }
+
+              let tempTaskPath: string;
+              let command: string;
+              try {
                 const fileName = options["dry-run"]
                   ? "bb-cloud-worker-task.md"
                   : `bb-cloud-worker-${randomUUID()}.md`;
@@ -480,12 +806,14 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
               if (options["dry-run"]) {
                 const payload = {
                   dryRun: true,
+                  backend: "claude" as const,
                   cwd: repoPath,
                   commit: gitState.commit,
                   dirty: gitState.dirty,
                   tier: resolved.tier,
                   model: resolved.model,
                   effort: resolved.effort,
+                  envId: null,
                   branch: mode.kind === "branch" ? mode.branch : null,
                   command,
                   task: taskDocument,
@@ -624,7 +952,9 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
 
               const run: CloudRun = {
                 sessionId: parsedSession.sessionId,
+                backend: "claude",
                 url: parsedSession.url,
+                envId: null,
                 name,
                 repoPath,
                 commit: gitState.commit,
@@ -653,7 +983,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
 
           spawn: cliCommand({
             summary:
-              "Spawn a visible Claude Code relay child thread that starts and polls a cloud session",
+              "Spawn a visible relay child thread that runs a Claude Cloud or Codex Cloud session",
             options: {
               "task-file": {
                 type: "string",
@@ -675,6 +1005,17 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 description:
                   "Run without changing, committing, or pushing any branch.",
               },
+              backend: {
+                type: "enum",
+                values: CLOUD_BACKENDS,
+                description:
+                  "Cloud backend (`claude` or `codex`, defaults to configured defaultBackend).",
+              },
+              env: {
+                type: "string",
+                description:
+                  "Codex Cloud environment ID (supported only with --backend codex).",
+              },
               tier: {
                 type: "enum",
                 values: TASK_TIERS,
@@ -683,7 +1024,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
               },
               model: {
                 type: "string",
-                description: "Override the tier default Claude model.",
+                description: "Override the tier default model.",
               },
               effort: {
                 type: "enum",
@@ -729,17 +1070,29 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
 
               let name: string;
               let resolved: ReturnType<typeof resolveExecution>;
+              let relayProvider: RelayProvider;
               let relayModel: string;
               let relayEffort: EffortLevel;
               try {
                 name = validateSessionName(options.name);
                 resolved = resolveExecution(currentSettings, {
+                  backend: options.backend as CloudBackend | undefined,
                   tier: options.tier as TaskTier,
                   model: options.model,
                   effort: options.effort as EffortLevel | undefined,
+                  envId: options.env,
                 });
-                relayModel = validateModel(currentSettings.relayModel);
-                relayEffort = validateEffort(currentSettings.relayEffort);
+                if (resolved.backend === "codex") {
+                  relayProvider = validateRelayProvider(
+                    currentSettings.codexRelayProvider,
+                  );
+                  relayModel = validateModel(currentSettings.codexRelayModel);
+                  relayEffort = validateEffort(currentSettings.codexRelayEffort);
+                } else {
+                  relayProvider = "claude-code";
+                  relayModel = validateModel(currentSettings.relayModel);
+                  relayEffort = validateEffort(currentSettings.relayEffort);
+                }
               } catch (error) {
                 throw toInvalidValueError(error);
               }
@@ -789,6 +1142,8 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 effort: resolved.effort,
                 pollIntervalSeconds: currentSettings.pollIntervalSeconds,
                 timeoutMinutes,
+                backend: resolved.backend,
+                envId: resolved.envId,
               });
 
               const environment = parentThread.environmentId
@@ -798,25 +1153,35 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                   } as const)
                 : ({ type: "project-default" } as const);
 
+              const title =
+                resolved.backend === "codex"
+                  ? `Cloud relay (codex): ${name}`
+                  : `Cloud relay: ${name}`;
+
               const spawnArgs = {
                 projectId: parentThread.projectId,
                 environment,
-                providerId: "claude-code",
+                providerId: relayProvider,
                 model: relayModel,
                 reasoningLevel: relayEffort,
-                permissionMode: "auto" as const,
+                permissionMode: permissionModeForRelayProvider(relayProvider),
                 parentThreadId,
                 visibility: "visible" as const,
-                title: `Cloud relay: ${name}`,
+                title,
                 prompt,
               };
 
               if (options["dry-run"]) {
                 const payload = {
                   dryRun: true,
+                  backend: resolved.backend,
+                  envId: resolved.envId,
                   tier: resolved.tier,
                   model: resolved.model,
                   effort: resolved.effort,
+                  relayProvider,
+                  relayModel,
+                  relayEffort,
                   branch: mode.kind === "branch" ? mode.branch : null,
                   pollIntervalSeconds: currentSettings.pollIntervalSeconds,
                   timeoutMinutes,
@@ -824,7 +1189,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 };
                 const stdout = options.json
                   ? `${JSON.stringify(payload, null, 2)}\n`
-                  : `Dry run relay spawn: ${spawnArgs.title} (${relayModel} / ${relayEffort})\n`;
+                  : `Dry run relay spawn: ${spawnArgs.title} (${relayProvider}: ${relayModel} / ${relayEffort})\n`;
                 return { exitCode: 0, stdout };
               }
 
@@ -834,9 +1199,12 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 relayThreadId: relayThread.id,
                 parentThreadId,
                 title: spawnArgs.title,
+                backend: resolved.backend,
+                envId: resolved.envId,
                 tier: resolved.tier,
                 model: resolved.model,
                 effort: resolved.effort,
+                relayProvider,
                 relayModel,
                 relayEffort,
                 branch: mode.kind === "branch" ? mode.branch : null,
@@ -850,8 +1218,167 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
             },
           }),
 
+          resume: cliCommand({
+            summary: "Send a follow-up message to an existing cloud session",
+            options: {
+              session: {
+                type: "string",
+                required: true,
+                description: "Existing cloud session or thread id.",
+              },
+              message: {
+                type: "string",
+                description: "Follow-up message text.",
+              },
+              "message-file": {
+                type: "string",
+                description:
+                  "Path to a file containing the follow-up message on the invoking host.",
+              },
+              backend: {
+                type: "enum",
+                values: CLOUD_BACKENDS,
+                default: "codex",
+                description: "Cloud backend (`codex` or `claude`, default `codex`).",
+              },
+              model: {
+                type: "string",
+                description: "Optional model override for the follow-up turn.",
+              },
+              effort: {
+                type: "enum",
+                values: EFFORT_LEVELS,
+                description: "Optional reasoning effort override.",
+              },
+              cwd: {
+                type: "string",
+                description:
+                  "Working directory (defaults to the caller working directory).",
+              },
+              "dry-run": {
+                type: "boolean",
+                description:
+                  "Preview the resume arguments without invoking Codex.",
+              },
+              json: {
+                type: "boolean",
+                description: "Emit machine-readable JSON.",
+              },
+            },
+            constraints: [
+              { kind: "exactly-one", options: ["message", "message-file"] },
+            ],
+            async run({ options }, ctx) {
+              let sessionId: string;
+              let backend: CloudBackend;
+              try {
+                sessionId = validateSessionId(options.session);
+                backend = validateBackend(options.backend);
+              } catch (error) {
+                throw toInvalidValueError(error);
+              }
+
+              if (backend === "claude") {
+                throw new PluginCliError(
+                  "bb cloud-worker resume supports only the codex backend",
+                  {
+                    code: "unsupported_backend",
+                    hint: `Run \`claude -p "<message>" --cloud ${sessionId} < /dev/null\` directly for Claude Cloud follow-ups.`,
+                  },
+                );
+              }
+
+              const currentSettings = await readSettings();
+              const targetCwd = options.cwd ?? ctx.cwd;
+              if (!targetCwd) {
+                throw new PluginCliError("working directory is required", {
+                  code: "missing_required",
+                  hint: "Pass --cwd <path> or run from inside a repository.",
+                });
+              }
+
+              let messageText: string;
+              if (options.message !== undefined) {
+                messageText = options.message;
+              } else {
+                const { hostId } = await resolveInvokingContext(
+                  bb,
+                  ctx.threadId,
+                  ctx.signal,
+                );
+                const resolvedMessagePath = resolvePathForPlatform(
+                  options["message-file"]!,
+                  targetCwd,
+                  platform,
+                );
+                messageText = await readHostTextFile(
+                  bb,
+                  hostId,
+                  resolvedMessagePath,
+                  ctx.signal,
+                );
+              }
+
+              if (messageText.trim().length === 0) {
+                throw new PluginCliError(
+                  "follow-up message must not be empty",
+                  { code: "invalid_value" },
+                );
+              }
+
+              let args: string[];
+              try {
+                args = buildCodexResumeArgs({
+                  sessionId,
+                  model: options.model,
+                  effort: options.effort as EffortLevel | undefined,
+                });
+              } catch (error) {
+                throw toInvalidValueError(error);
+              }
+
+              const cwd = normalizeRepoPath(targetCwd, platform);
+              if (options["dry-run"]) {
+                const payload = {
+                  dryRun: true,
+                  sessionId,
+                  backend: "codex" as const,
+                  cwd,
+                  args,
+                  message: messageText,
+                };
+                const stdout = options.json
+                  ? `${JSON.stringify(payload, null, 2)}\n`
+                  : `Dry run resume (codex ${sessionId})\nArgs: codex ${args.join(" ")}\n`;
+                return { exitCode: 0, stdout };
+              }
+
+              const { parsed } = await runCodexAndParse(codexRunner, {
+                args,
+                stdinText: messageText,
+                cwd,
+                signal: ctx.signal,
+                timeoutMs: currentSettings.timeoutMinutes * 60_000,
+              });
+
+              const resultPayload = {
+                sessionId: parsed.sessionId ?? sessionId,
+                backend: "codex" as const,
+                finalMessage: parsed.finalMessage,
+                turnCompleted: parsed.turnCompleted,
+              };
+              const header = `Resumed Codex Cloud session ${resultPayload.sessionId}`;
+              const stdout = options.json
+                ? `${JSON.stringify(resultPayload, null, 2)}\n`
+                : parsed.finalMessage
+                  ? `${header}\n\n${parsed.finalMessage}\n`
+                  : `${header}\n`;
+              return { exitCode: 0, stdout };
+            },
+          }),
+
           list: cliCommand({
-            summary: "List recorded Claude Cloud worker runs newest first",
+            summary: "List recorded cloud worker runs newest first",
             options: {
               limit: {
                 type: "integer",
@@ -859,6 +1386,11 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
                 max: 100,
                 default: 20,
                 description: "Maximum number of runs to return (1 to 100).",
+              },
+              backend: {
+                type: "enum",
+                values: CLOUD_BACKENDS,
+                description: "Filter recorded runs by backend (`claude` or `codex`).",
               },
               json: {
                 type: "boolean",
@@ -868,6 +1400,7 @@ export function createPlugin(deps: CloudWorkerPluginDeps = {}) {
             async run({ options }) {
               const runs = await listRuns(bb.storage.kv, {
                 limit: options.limit,
+                backend: options.backend as CloudBackend | undefined,
               });
               const stdout = options.json
                 ? `${JSON.stringify({ runs }, null, 2)}\n`

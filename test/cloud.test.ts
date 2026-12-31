@@ -3,14 +3,22 @@ import {
   DEFAULT_CLOUD_WORKER_SETTINGS,
   MAX_TASK_DOCUMENT_CHARS,
   buildCloudCommand,
+  buildCodexExecArgs,
+  buildCodexResumeArgs,
   buildRelayPrompt,
   buildTaskDocument,
   isInteractivePrompt,
   parseCloudSessionOutput,
+  parseCodexJsonlOutput,
+  permissionModeForRelayProvider,
   resolveExecution,
+  validateBackend,
   validateBranch,
   validateEffort,
+  validateEnvId,
   validateModel,
+  validateRelayProvider,
+  validateSessionId,
   validateSessionName,
   type CloudRun,
 } from "../src/cloud.ts";
@@ -37,7 +45,9 @@ function createMemoryKv(): RunKvStore & { data: Map<string, unknown> } {
 function makeRun(overrides: Partial<CloudRun> = {}): CloudRun {
   return {
     sessionId: "session_01AbC",
+    backend: "claude",
     url: "https://claude.ai/code/session_01AbC",
+    envId: null,
     name: "unit-tests",
     repoPath: "/repo",
     commit: "abcdef1234567890",
@@ -53,11 +63,13 @@ function makeRun(overrides: Partial<CloudRun> = {}): CloudRun {
 }
 
 describe("resolveExecution", () => {
-  it("defaults to standard tier settings", () => {
+  it("defaults to standard tier settings on default backend", () => {
     expect(resolveExecution(DEFAULT_CLOUD_WORKER_SETTINGS)).toEqual({
+      backend: "claude",
       tier: "standard",
       model: "sonnet",
       effort: "medium",
+      envId: null,
     });
   });
 
@@ -65,9 +77,11 @@ describe("resolveExecution", () => {
     expect(
       resolveExecution(DEFAULT_CLOUD_WORKER_SETTINGS, { tier: "heavy" }),
     ).toEqual({
+      backend: "claude",
       tier: "heavy",
       model: "opus",
       effort: "high",
+      envId: null,
     });
   });
 
@@ -79,14 +93,97 @@ describe("resolveExecution", () => {
         effort: "xhigh",
       }),
     ).toEqual({
+      backend: "claude",
       tier: "standard",
       model: "opus[1m]",
       effort: "xhigh",
+      envId: null,
+    });
+  });
+
+  it("rejects non-empty --env override on claude backend", () => {
+    expect(() =>
+      resolveExecution(DEFAULT_CLOUD_WORKER_SETTINGS, {
+        backend: "claude",
+        envId: "env_123",
+      }),
+    ).toThrow("--env is only supported with --backend codex");
+  });
+
+  it("resolves codex standard/heavy defaults and envId precedence", () => {
+    expect(
+      resolveExecution(DEFAULT_CLOUD_WORKER_SETTINGS, { backend: "codex" }),
+    ).toEqual({
+      backend: "codex",
+      tier: "standard",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      envId: null,
+    });
+
+    expect(
+      resolveExecution(
+        {
+          ...DEFAULT_CLOUD_WORKER_SETTINGS,
+          defaultBackend: "codex",
+          codexEnvId: "env_default",
+        },
+        { tier: "heavy" },
+      ),
+    ).toEqual({
+      backend: "codex",
+      tier: "heavy",
+      model: "gpt-6.3-astra",
+      effort: "high",
+      envId: "env_default",
+    });
+
+    expect(
+      resolveExecution(
+        {
+          ...DEFAULT_CLOUD_WORKER_SETTINGS,
+          codexEnvId: "env_default",
+        },
+        { backend: "codex", envId: "env_override" },
+      ),
+    ).toEqual({
+      backend: "codex",
+      tier: "standard",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      envId: "env_override",
     });
   });
 });
 
 describe("boundary validators", () => {
+  it("validates backends, relay providers, env ids, session ids, and permission modes", () => {
+    expect(validateBackend("claude")).toBe("claude");
+    expect(validateBackend("codex")).toBe("codex");
+    expect(() => validateBackend("other")).toThrow();
+
+    expect(validateRelayProvider("claude-code")).toBe("claude-code");
+    expect(validateRelayProvider("codex")).toBe("codex");
+    expect(validateRelayProvider("antigravity-cli")).toBe("antigravity-cli");
+    expect(() => validateRelayProvider("qwen")).toThrow();
+
+    expect(permissionModeForRelayProvider("claude-code")).toBe("auto");
+    expect(permissionModeForRelayProvider("codex")).toBe("auto");
+    expect(permissionModeForRelayProvider("antigravity-cli")).toBe("full");
+
+    expect(validateEnvId("")).toBe("");
+    expect(validateEnvId("env_prod.1-a")).toBe("env_prod.1-a");
+    expect(() => validateEnvId("bad env")).toThrow();
+    expect(() => validateEnvId("env/1")).toThrow();
+
+    expect(validateSessionId("550e8400-e29b-41d4-a716-446655440000")).toBe(
+      "550e8400-e29b-41d4-a716-446655440000",
+    );
+    expect(validateSessionId("session_01AbC")).toBe("session_01AbC");
+    expect(() => validateSessionId("")).toThrow();
+    expect(() => validateSessionId("bad id")).toThrow();
+    expect(() => validateSessionId("../escape")).toThrow();
+  });
   it("validates session names", () => {
     expect(validateSessionName("fix-api_1")).toBe("fix-api_1");
     expect(() => validateSessionName("bad name")).toThrow();
@@ -162,6 +259,189 @@ describe("buildTaskDocument", () => {
         taskBody: "a".repeat(MAX_TASK_DOCUMENT_CHARS),
       }),
     ).toThrow(/30000/);
+  });
+
+  it("adds Codex default-branch fetch/checkout instructions for branch and read-only modes", () => {
+    const branchDoc = buildTaskDocument({
+      backend: "codex",
+      commit: "abc1234",
+      mode: { kind: "branch", branch: "feat/codex-cloud" },
+      taskBody: "Implement feature.",
+    });
+
+    expect(branchDoc).toContain("origin's default branch");
+    expect(branchDoc).toContain("git fetch origin");
+    expect(branchDoc).toContain("origin/feat/codex-cloud");
+    expect(branchDoc).toContain("commit abc1234");
+    expect(branchDoc).toContain("Never push to master, main or any other branch.");
+
+    const readOnlyDoc = buildTaskDocument({
+      backend: "codex",
+      commit: "abc1234",
+      mode: { kind: "read-only" },
+      taskBody: "Run tests.",
+    });
+
+    expect(readOnlyDoc).toContain("This is a read-only task.");
+    expect(readOnlyDoc).toContain("git fetch origin");
+    expect(readOnlyDoc).toContain("abc1234");
+    expect(readOnlyDoc).toContain("Do not change, commit or push anything.");
+  });
+});
+
+describe("codex args and JSONL parser", () => {
+  it("builds codex exec and resume argv cleanly", () => {
+    expect(
+      buildCodexExecArgs({
+        cwd: "C:\\repos\\app",
+        model: "gpt-6.2-sol",
+        effort: "medium",
+        envId: null,
+      }),
+    ).toEqual([
+      "exec",
+      "--cloud",
+      "--model",
+      "gpt-6.2-sol",
+      "--effort",
+      "medium",
+      "--json",
+      "-C",
+      "C:\\repos\\app",
+      "-",
+    ]);
+
+    expect(
+      buildCodexExecArgs({
+        cwd: "/repos/app",
+        model: "gpt-6.3-astra",
+        effort: "high",
+        envId: "env_prod",
+      }),
+    ).toEqual([
+      "exec",
+      "--cloud",
+      "--model",
+      "gpt-6.3-astra",
+      "--effort",
+      "high",
+      "--env",
+      "env_prod",
+      "--json",
+      "-C",
+      "/repos/app",
+      "-",
+    ]);
+
+    expect(
+      buildCodexResumeArgs({
+        sessionId: "550e8400-e29b-41d4-a716-446655440000",
+      }),
+    ).toEqual([
+      "exec",
+      "resume",
+      "--cloud",
+      "--json",
+      "550e8400-e29b-41d4-a716-446655440000",
+      "-",
+    ]);
+
+    expect(
+      buildCodexResumeArgs({
+        sessionId: "thread_99",
+        model: "gpt-6.3-astra",
+        effort: "high",
+      }),
+    ).toEqual([
+      "exec",
+      "resume",
+      "--cloud",
+      "--model",
+      "gpt-6.3-astra",
+      "--effort",
+      "high",
+      "--json",
+      "thread_99",
+      "-",
+    ]);
+  });
+
+  it("parses Codex JSONL output, prefers final_answer, skips warnings, and extracts errors", () => {
+    const stdout = [
+      "Warning: non-json diagnostic line",
+      JSON.stringify({
+        type: "thread.started",
+        thread_id: "550e8400-e29b-41d4-a716-446655440000",
+      }),
+      JSON.stringify({ type: "turn.started" }),
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "i1",
+          type: "agent_message",
+          text: "Checking repository...",
+          phase: "commentary",
+        },
+      }),
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "i2",
+          type: "agent_message",
+          text: "All 42 tests passed.",
+          phase: "final_answer",
+        },
+      }),
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "i3",
+          type: "agent_message",
+          text: "Trailing commentary note",
+          phase: "commentary",
+        },
+      }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 100 } }),
+    ].join("\n");
+
+    expect(parseCodexJsonlOutput(stdout)).toEqual({
+      sessionId: "550e8400-e29b-41d4-a716-446655440000",
+      finalMessage: "All 42 tests passed.",
+      turnCompleted: true,
+      error: null,
+    });
+
+    const fallbackStdout = [
+      JSON.stringify({ type: "thread.started", thread_id: "thread_fallback" }),
+      JSON.stringify({
+        type: "item.completed",
+        item: { id: "i1", type: "agent_message", text: "First note" },
+      }),
+      JSON.stringify({
+        type: "item.completed",
+        item: { id: "i2", type: "agent_message", text: "Second note" },
+      }),
+    ].join("\n");
+    expect(parseCodexJsonlOutput(fallbackStdout)).toEqual({
+      sessionId: "thread_fallback",
+      finalMessage: "Second note",
+      turnCompleted: false,
+      error: null,
+    });
+
+    const failedStdout = [
+      JSON.stringify({ type: "thread.started", thread_id: "thread_err" }),
+      JSON.stringify({
+        type: "turn.failed",
+        error: { message: "Rate limit exceeded" },
+      }),
+    ].join("\n");
+    expect(parseCodexJsonlOutput(failedStdout)).toEqual({
+      sessionId: "thread_err",
+      finalMessage: null,
+      turnCompleted: false,
+      error: "Rate limit exceeded",
+    });
   });
 });
 
@@ -256,7 +536,7 @@ describe("buildRelayPrompt", () => {
       timeoutMinutes: 45,
     });
 
-    expect(prompt).toContain("bb cloud-worker start");
+    expect(prompt).toContain("bb cloud-worker start --backend claude");
     expect(prompt).toContain("--branch feat/api-tests");
     expect(prompt).toContain("--tier heavy --model opus --effort high");
     expect(prompt).toContain("mcp__claude-code-remote__list_events");
@@ -266,6 +546,31 @@ describe("buildRelayPrompt", () => {
     expect(prompt).toContain("Never answer folder trust or confirmation prompts");
     expect(prompt).toContain("Never stop bun, node, or docker processes by name");
     expect(prompt).toContain("word-for-word");
+  });
+
+  it("builds Codex relay prompt that waits for start --backend codex and reports finalMessage", () => {
+    const prompt = buildRelayPrompt({
+      repoDir: "/repos/app",
+      taskFile: "/tmp/task.md",
+      name: "codex-check",
+      mode: { kind: "read-only" },
+      tier: "standard",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      pollIntervalSeconds: 90,
+      timeoutMinutes: 60,
+      backend: "codex",
+      envId: "env_ci",
+    });
+
+    expect(prompt).toContain("bb cloud-worker start --backend codex");
+    expect(prompt).toContain("--read-only");
+    expect(prompt).toContain("--env env_ci");
+    expect(prompt).toContain("waits until the Codex Cloud turn completes");
+    expect(prompt).toContain("finalMessage");
+    expect(prompt).toContain("word-for-word");
+    expect(prompt).toContain("Never stop bun, node, or docker processes by name");
+    expect(prompt).not.toContain("mcp__claude-code-remote__list_events");
   });
 });
 
@@ -311,6 +616,66 @@ describe("runs KV store", () => {
     expect(capped).toHaveLength(100);
     expect(capped[0]?.sessionId).toBe("session_104");
     expect(await getRun(kv, "broken")).toBeUndefined();
+  });
+
+  it("reads legacy Claude runs without backend/envId and filters by backend before limit", async () => {
+    const kv = createMemoryKv();
+    await kv.set("run:session_legacy", {
+      sessionId: "session_legacy",
+      url: "https://claude.ai/code/session_legacy",
+      name: "legacy",
+      repoPath: "/repo",
+      commit: "111111",
+      branch: null,
+      tier: "standard",
+      model: "sonnet",
+      effort: "medium",
+      parentThreadId: null,
+      relayThreadId: null,
+      startedAt: "2026-12-30T10:00:00.000Z",
+    });
+
+    await saveRun(
+      kv,
+      makeRun({
+        sessionId: "codex-older",
+        backend: "codex",
+        url: null,
+        envId: "env_1",
+        model: "gpt-6.2-sol",
+        startedAt: "2026-12-30T09:00:00.000Z",
+      }),
+    );
+
+    await saveRun(
+      kv,
+      makeRun({
+        sessionId: "session_newer",
+        backend: "claude",
+        startedAt: "2026-12-30T11:00:00.000Z",
+      }),
+    );
+
+    expect(await getRun(kv, "session_legacy")).toMatchObject({
+      sessionId: "session_legacy",
+      backend: "claude",
+      envId: null,
+    });
+
+    const codexOnly = await listRuns(kv, { backend: "codex", limit: 1 });
+    expect(codexOnly).toHaveLength(1);
+    expect(codexOnly[0]).toMatchObject({
+      sessionId: "codex-older",
+      backend: "codex",
+      url: null,
+      envId: "env_1",
+    });
+
+    const claudeOnly = await listRuns(kv, { backend: "claude", limit: 10 });
+    expect(claudeOnly.map((r) => r.sessionId)).toEqual([
+      "session_newer",
+      "session_legacy",
+    ]);
   });
 });
 

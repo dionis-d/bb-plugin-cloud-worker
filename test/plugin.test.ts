@@ -7,6 +7,7 @@ import {
 } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it, vi } from "vitest";
 import { createPlugin } from "../server.ts";
+import type { CodexExecInput, CodexRunner } from "../src/codex.ts";
 import type { GitInspector } from "../src/git.ts";
 
 const PACKAGE_ROOT = path.resolve(
@@ -93,20 +94,32 @@ describe("cloud-worker plugin", () => {
     const initial = await harness.behavior.runCli(["config", "--json"]);
     expect(initial.exitCode).toBe(0);
     expect(JSON.parse(initial.stdout)).toEqual({
+      defaultBackend: "claude",
       standardModel: "sonnet",
       standardEffort: "medium",
       heavyModel: "opus",
       heavyEffort: "high",
       relayModel: "claude-haiku-5-5",
       relayEffort: "medium",
+      codexStandardModel: "gpt-6.2-sol",
+      codexStandardEffort: "medium",
+      codexHeavyModel: "gpt-6.3-astra",
+      codexHeavyEffort: "high",
+      codexEnvId: "",
+      codexRelayProvider: "codex",
+      codexRelayModel: "gpt-6-luna",
+      codexRelayEffort: "low",
       pollIntervalSeconds: 90,
       timeoutMinutes: 60,
       extraRules: "",
     });
 
     await harness.behavior.setSettings({
+      defaultBackend: "codex",
       standardModel: "sonnet[1m]",
       heavyEffort: "xhigh",
+      codexEnvId: "env_team-1",
+      codexRelayProvider: "antigravity-cli",
       pollIntervalSeconds: 45,
       extraRules: "- Run vitest before pushing.",
     });
@@ -114,14 +127,26 @@ describe("cloud-worker plugin", () => {
     const updated = await harness.behavior.runCli(["config", "--json"]);
     expect(updated.exitCode).toBe(0);
     expect(JSON.parse(updated.stdout)).toMatchObject({
+      defaultBackend: "codex",
       standardModel: "sonnet[1m]",
       heavyEffort: "xhigh",
+      codexEnvId: "env_team-1",
+      codexRelayProvider: "antigravity-cli",
       pollIntervalSeconds: 45,
       extraRules: "- Run vitest before pushing.",
     });
 
     await expect(
       harness.behavior.setSettings({ standardModel: "bad model name" }),
+    ).rejects.toThrow();
+    await expect(
+      harness.behavior.setSettings({ codexEnvId: "bad env id" }),
+    ).rejects.toThrow();
+    await expect(
+      harness.behavior.setSettings({ defaultBackend: "invalid" }),
+    ).rejects.toThrow();
+    await expect(
+      harness.behavior.setSettings({ codexRelayProvider: "unknown" }),
     ).rejects.toThrow();
     await expect(
       harness.behavior.setSettings({ pollIntervalSeconds: 5 }),
@@ -366,7 +391,9 @@ describe("cloud-worker plugin", () => {
       runs: [
         {
           sessionId: "session_01RealRun",
+          backend: "claude",
           url: "https://claude.ai/code/session_01RealRun",
+          envId: null,
           name: "api-checks",
           repoPath: "/repos/demo",
           commit: "deadbeef01",
@@ -862,6 +889,676 @@ describe("cloud-worker plugin", () => {
     expect(res.exitCode).toBe(0);
     const body = JSON.parse(res.stdout);
     expect(body.spawn.prompt).toContain("--task-file /tmp/storage/tasks/gate.md");
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("supports start --backend codex for dry-run, real run, error handling, and rejects --env on claude", async () => {
+    const codexCalls: CodexExecInput[] = [];
+    const codexRunner: CodexRunner = async (input) => {
+      codexCalls.push(input);
+      return {
+        stdout: [
+          JSON.stringify({
+            type: "thread.started",
+            thread_id: "550e8400-e29b-41d4-a716-446655440000",
+          }),
+          JSON.stringify({ type: "turn.started" }),
+          JSON.stringify({
+            type: "item.completed",
+            item: {
+              id: "m1",
+              type: "agent_message",
+              text: "Pushed feat/codex-check and all tests passed.",
+              phase: "final_answer",
+            },
+          }),
+          JSON.stringify({ type: "turn.completed", usage: {} }),
+        ].join("\n"),
+        stderr: "",
+        exitCode: 0,
+      };
+    };
+
+    const relayThread = makeThreadResponse({
+      id: "thr_codex_relay",
+      projectId: "proj_main",
+      environmentId: "env_main",
+      parentThreadId: "thr_coord",
+      originPluginId: "cloud-worker",
+    });
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      settings: {
+        codexEnvId: "env_from_settings",
+      },
+      sdk: {
+        threads: { get: async () => relayThread },
+        environments: {
+          get: async () => makeFakeEnvironment({ id: "env_main", hostId: "host_1" }),
+        },
+        files: {
+          read: async () => ({
+            path: "/repos/demo/task.md",
+            content: "Run test suite on Codex Cloud.",
+            contentEncoding: "utf8" as const,
+            sha256: "abc",
+            sizeBytes: 30,
+          }),
+        },
+      },
+    });
+
+    await createPlugin({
+      git: makeGitInspector({
+        repoRoot: "/repos/demo",
+        commit: "fedcba987654",
+        dirty: true,
+      }),
+      codex: codexRunner,
+      platform: "linux",
+      now: () => new Date("2026-12-31T10:00:00.000Z"),
+    })(bb);
+
+    const claudeWithEnv = await harness.behavior.runCli(
+      [
+        "start",
+        "--backend",
+        "claude",
+        "--env",
+        "env_bad",
+        "--task-file",
+        "/repos/demo/task.md",
+        "--name",
+        "bad-env",
+        "--read-only",
+        "--json",
+      ],
+      { cwd: "/repos/demo", threadId: "thr_codex_relay" },
+    );
+    expect(claudeWithEnv.exitCode).toBe(1);
+    const claudeEnvErr = JSON.parse(claudeWithEnv.stdout);
+    expect(claudeEnvErr.error.code).toBe("invalid_value");
+    expect(claudeEnvErr.error.message).toContain(
+      "--env is only supported with --backend codex",
+    );
+
+    const dryRes = await harness.behavior.runCli(
+      [
+        "start",
+        "--backend",
+        "codex",
+        "--task-file",
+        "/repos/demo/task.md",
+        "--name",
+        "codex-dry",
+        "--branch",
+        "feat/codex-check",
+        "--tier",
+        "heavy",
+        "--dry-run",
+        "--json",
+      ],
+      { cwd: "/repos/demo", threadId: "thr_codex_relay" },
+    );
+    expect(dryRes.exitCode).toBe(0);
+    const dryBody = JSON.parse(dryRes.stdout);
+    expect(dryBody).toMatchObject({
+      dryRun: true,
+      backend: "codex",
+      cwd: "/repos/demo",
+      commit: "fedcba987654",
+      dirty: true,
+      tier: "heavy",
+      model: "gpt-6.3-astra",
+      effort: "high",
+      envId: "env_from_settings",
+      branch: "feat/codex-check",
+      args: [
+        "exec",
+        "--cloud",
+        "--model",
+        "gpt-6.3-astra",
+        "--effort",
+        "high",
+        "--env",
+        "env_from_settings",
+        "--json",
+        "-C",
+        "/repos/demo",
+        "-",
+      ],
+    });
+    expect(dryBody.task).toContain("origin's default branch");
+    expect(dryBody.task).toContain("commit fedcba987654");
+    expect(codexCalls).toHaveLength(0);
+    expect(harness.inspection.sdk.callsTo("terminals.create")).toHaveLength(0);
+
+    const realRes = await harness.behavior.runCli(
+      [
+        "start",
+        "--backend",
+        "codex",
+        "--env",
+        "env_override",
+        "--task-file",
+        "/repos/demo/task.md",
+        "--name",
+        "codex-real",
+        "--branch",
+        "feat/codex-check",
+        "--json",
+      ],
+      { cwd: "/repos/demo", threadId: "thr_codex_relay" },
+    );
+    expect(realRes.exitCode).toBe(0);
+    const realBody = JSON.parse(realRes.stdout);
+    expect(realBody).toEqual({
+      sessionId: "550e8400-e29b-41d4-a716-446655440000",
+      backend: "codex",
+      url: null,
+      envId: "env_override",
+      name: "codex-real",
+      repoPath: "/repos/demo",
+      commit: "fedcba987654",
+      branch: "feat/codex-check",
+      tier: "standard",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      parentThreadId: "thr_coord",
+      relayThreadId: "thr_codex_relay",
+      startedAt: "2026-12-31T10:00:00.000Z",
+      finalMessage: "Pushed feat/codex-check and all tests passed.",
+      turnCompleted: true,
+      uncommittedChangesNotSent: true,
+    });
+
+    expect(codexCalls).toHaveLength(1);
+    expect(codexCalls[0]?.args).toEqual([
+      "exec",
+      "--cloud",
+      "--model",
+      "gpt-6.2-sol",
+      "--effort",
+      "medium",
+      "--env",
+      "env_override",
+      "--json",
+      "-C",
+      "/repos/demo",
+      "-",
+    ]);
+    expect(codexCalls[0]?.stdinText).toContain("Run test suite on Codex Cloud.");
+    expect(codexCalls[0]?.timeoutMs).toBe(60 * 60_000);
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("reports codex failures and missing session ids cleanly on start --backend codex", async () => {
+    let mode: "fail_exit" | "missing_session" | "timeout" = "fail_exit";
+    const codexRunner: CodexRunner = async () => {
+      if (mode === "timeout") {
+        const err = new Error("Codex execution timed out after 60s");
+        err.name = "TimeoutError";
+        throw err;
+      }
+      if (mode === "missing_session") {
+        return {
+          stdout: JSON.stringify({ type: "turn.completed" }),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      return {
+        stdout: JSON.stringify({
+          type: "turn.failed",
+          error: { message: "Quota exhausted" },
+        }),
+        stderr: "codex failed",
+        exitCode: 1,
+      };
+    };
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      sdk: {
+        system: {
+          config: async () =>
+            ({ primaryHostId: "host_primary" }) as Awaited<
+              ReturnType<typeof bb.sdk.system.config>
+            >,
+        },
+        files: {
+          read: async () => ({
+            path: "/repos/demo/task.md",
+            content: "Check build.",
+            contentEncoding: "utf8" as const,
+            sha256: "abc",
+            sizeBytes: 12,
+          }),
+        },
+      },
+    });
+
+    await createPlugin({
+      git: makeGitInspector({ repoRoot: "/repos/demo" }),
+      codex: codexRunner,
+      platform: "linux",
+    })(bb);
+
+    const failRes = await harness.behavior.runCli(
+      [
+        "start",
+        "--backend",
+        "codex",
+        "--task-file",
+        "/repos/demo/task.md",
+        "--name",
+        "err-run",
+        "--read-only",
+        "--json",
+      ],
+      { cwd: "/repos/demo" },
+    );
+    expect(failRes.exitCode).toBe(1);
+    expect(JSON.parse(failRes.stdout).error.code).toBe("codex_failed");
+    expect(JSON.parse(failRes.stdout).error.message).toContain("Quota exhausted");
+
+    mode = "missing_session";
+    const missingRes = await harness.behavior.runCli(
+      [
+        "start",
+        "--backend",
+        "codex",
+        "--task-file",
+        "/repos/demo/task.md",
+        "--name",
+        "missing-id",
+        "--read-only",
+        "--json",
+      ],
+      { cwd: "/repos/demo" },
+    );
+    expect(missingRes.exitCode).toBe(1);
+    expect(JSON.parse(missingRes.stdout).error.code).toBe("session_not_created");
+
+    mode = "timeout";
+    const timeoutRes = await harness.behavior.runCli(
+      [
+        "start",
+        "--backend",
+        "codex",
+        "--task-file",
+        "/repos/demo/task.md",
+        "--name",
+        "timeout-run",
+        "--read-only",
+        "--json",
+      ],
+      { cwd: "/repos/demo" },
+    );
+    expect(timeoutRes.exitCode).toBe(1);
+    expect(JSON.parse(timeoutRes.stdout).error.code).toBe("timeout");
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("spawns codex relay threads with provider-appropriate permissionMode (codex -> auto, antigravity-cli -> full)", async () => {
+    const parentThread = makeThreadResponse({
+      id: "thr_coord",
+      projectId: "proj_main",
+      environmentId: "env_main",
+    });
+    const spawnedThread = makeThreadResponse({
+      id: "thr_relay_codex",
+      projectId: "proj_main",
+      environmentId: "env_main",
+      parentThreadId: "thr_coord",
+    });
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      sdk: {
+        threads: {
+          get: async () => parentThread,
+          spawn: async () => spawnedThread,
+        },
+        environments: {
+          get: async () => makeFakeEnvironment({ id: "env_main", path: "/repos/proj" }),
+        },
+      },
+    });
+
+    await createPlugin({ platform: "linux" })(bb);
+
+    const codexSpawnRes = await harness.behavior.runCli(
+      [
+        "spawn",
+        "--backend",
+        "codex",
+        "--env",
+        "env_ci",
+        "--task-file",
+        "/tmp/task.md",
+        "--name",
+        "codex-gate",
+        "--read-only",
+        "--json",
+      ],
+      { cwd: "/repos/proj", threadId: "thr_coord" },
+    );
+    expect(codexSpawnRes.exitCode).toBe(0);
+    expect(JSON.parse(codexSpawnRes.stdout)).toMatchObject({
+      relayThreadId: "thr_relay_codex",
+      backend: "codex",
+      envId: "env_ci",
+      title: "Cloud relay (codex): codex-gate",
+      model: "gpt-6.2-sol",
+      effort: "medium",
+      relayProvider: "codex",
+      relayModel: "gpt-6-luna",
+      relayEffort: "low",
+    });
+
+    const firstSpawn = harness.inspection.sdk.callsTo("threads.spawn")[0]?.[0];
+    expect(firstSpawn).toMatchObject({
+      providerId: "codex",
+      model: "gpt-6-luna",
+      reasoningLevel: "low",
+      permissionMode: "auto",
+      title: "Cloud relay (codex): codex-gate",
+      prompt: expect.stringContaining("bb cloud-worker start --backend codex"),
+    });
+    expect(firstSpawn).toMatchObject({
+      prompt: expect.stringContaining("--env env_ci"),
+    });
+
+    await harness.behavior.setSettings({
+      codexRelayProvider: "antigravity-cli",
+      codexRelayModel: "gemini-4-helium",
+      codexRelayEffort: "medium",
+    });
+
+    const agyDryRes = await harness.behavior.runCli(
+      [
+        "spawn",
+        "--backend",
+        "codex",
+        "--task-file",
+        "/tmp/task.md",
+        "--name",
+        "agy-relay",
+        "--read-only",
+        "--dry-run",
+        "--json",
+      ],
+      { cwd: "/repos/proj", threadId: "thr_coord" },
+    );
+    expect(agyDryRes.exitCode).toBe(0);
+    const agyBody = JSON.parse(agyDryRes.stdout);
+    expect(agyBody).toMatchObject({
+      dryRun: true,
+      backend: "codex",
+      relayProvider: "antigravity-cli",
+      relayModel: "gemini-4-helium",
+      relayEffort: "medium",
+    });
+    expect(agyBody.spawn).toMatchObject({
+      providerId: "antigravity-cli",
+      model: "gemini-4-helium",
+      reasoningLevel: "medium",
+      permissionMode: "full",
+      title: "Cloud relay (codex): agy-relay",
+    });
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("supports resume with --message, --message-file, --dry-run, and returns Claude hint error", async () => {
+    const codexCalls: CodexExecInput[] = [];
+    const codexRunner: CodexRunner = async (input) => {
+      codexCalls.push(input);
+      return {
+        stdout: [
+          JSON.stringify({
+            type: "thread.started",
+            thread_id: "550e8400-e29b-41d4-a716-446655440000",
+          }),
+          JSON.stringify({
+            type: "item.completed",
+            item: {
+              id: "m2",
+              type: "agent_message",
+              text: "Re-ran lint after fix: 0 errors.",
+              phase: "final_answer",
+            },
+          }),
+          JSON.stringify({ type: "turn.completed" }),
+        ].join("\n"),
+        stderr: "",
+        exitCode: 0,
+      };
+    };
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      sdk: {
+        system: {
+          config: async () =>
+            ({ primaryHostId: "host_primary" }) as Awaited<
+              ReturnType<typeof bb.sdk.system.config>
+            >,
+        },
+        files: {
+          read: async () => ({
+            path: "/repos/demo/followup.md",
+            content: "Please also run npm run typecheck.",
+            contentEncoding: "utf8" as const,
+            sha256: "abc",
+            sizeBytes: 34,
+          }),
+        },
+      },
+    });
+
+    await createPlugin({
+      codex: codexRunner,
+      platform: "linux",
+    })(bb);
+
+    const claudeRes = await harness.behavior.runCli(
+      [
+        "resume",
+        "--backend",
+        "claude",
+        "--session",
+        "session_01AbC",
+        "--message",
+        "Continue please",
+        "--json",
+      ],
+      { cwd: "/repos/demo" },
+    );
+    expect(claudeRes.exitCode).toBe(1);
+    const claudeErr = JSON.parse(claudeRes.stdout);
+    expect(claudeErr.error.code).toBe("unsupported_backend");
+    expect(claudeErr.error.hint).toContain(
+      'claude -p "<message>" --cloud session_01AbC < /dev/null',
+    );
+
+    const dryRes = await harness.behavior.runCli(
+      [
+        "resume",
+        "--session",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "--message",
+        "Fix lint warning",
+        "--model",
+        "gpt-6.3-astra",
+        "--effort",
+        "high",
+        "--dry-run",
+        "--json",
+      ],
+      { cwd: "/repos/demo" },
+    );
+    expect(dryRes.exitCode).toBe(0);
+    expect(JSON.parse(dryRes.stdout)).toEqual({
+      dryRun: true,
+      sessionId: "550e8400-e29b-41d4-a716-446655440000",
+      backend: "codex",
+      cwd: "/repos/demo",
+      args: [
+        "exec",
+        "resume",
+        "--cloud",
+        "--model",
+        "gpt-6.3-astra",
+        "--effort",
+        "high",
+        "--json",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "-",
+      ],
+      message: "Fix lint warning",
+    });
+    expect(codexCalls).toHaveLength(0);
+
+    const msgRes = await harness.behavior.runCli(
+      [
+        "resume",
+        "--session",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "--message",
+        "Fix lint warning",
+        "--json",
+      ],
+      { cwd: "/repos/demo" },
+    );
+    expect(msgRes.exitCode).toBe(0);
+    expect(JSON.parse(msgRes.stdout)).toEqual({
+      sessionId: "550e8400-e29b-41d4-a716-446655440000",
+      backend: "codex",
+      finalMessage: "Re-ran lint after fix: 0 errors.",
+      turnCompleted: true,
+    });
+    expect(codexCalls[0]?.stdinText).toBe("Fix lint warning");
+
+    const fileRes = await harness.behavior.runCli(
+      [
+        "resume",
+        "--session",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "--message-file",
+        "followup.md",
+        "--json",
+      ],
+      { cwd: "/repos/demo" },
+    );
+    expect(fileRes.exitCode).toBe(0);
+    expect(codexCalls[1]?.stdinText).toBe("Please also run npm run typecheck.");
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("filters recorded runs in list --backend including legacy runs stored without backend", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "cloud-worker",
+      sdk: {
+        system: {
+          config: async () =>
+            ({ primaryHostId: "host_primary" }) as Awaited<
+              ReturnType<typeof bb.sdk.system.config>
+            >,
+        },
+        files: {
+          read: async () => ({
+            path: "/repos/demo/task.md",
+            content: "Check tests.",
+            contentEncoding: "utf8" as const,
+            sha256: "abc",
+            sizeBytes: 12,
+          }),
+        },
+      },
+    });
+
+    await createPlugin({
+      git: makeGitInspector({ repoRoot: "/repos/demo" }),
+      codex: async () => ({
+        stdout: [
+          JSON.stringify({ type: "thread.started", thread_id: "codex_1" }),
+          JSON.stringify({
+            type: "item.completed",
+            item: { id: "m1", type: "agent_message", text: "Done", phase: "final_answer" },
+          }),
+          JSON.stringify({ type: "turn.completed" }),
+        ].join("\n"),
+        stderr: "",
+        exitCode: 0,
+      }),
+      platform: "linux",
+      now: () => new Date("2026-12-31T12:00:00.000Z"),
+    })(bb);
+
+    await bb.storage.kv.set("run:session_old_claude", {
+      sessionId: "session_old_claude",
+      url: "https://claude.ai/code/session_old_claude",
+      name: "old-claude",
+      repoPath: "/repos/demo",
+      commit: "111111",
+      branch: null,
+      tier: "standard",
+      model: "sonnet",
+      effort: "medium",
+      parentThreadId: null,
+      relayThreadId: null,
+      startedAt: "2026-12-30T12:00:00.000Z",
+    });
+
+    const startRes = await harness.behavior.runCli(
+      [
+        "start",
+        "--backend",
+        "codex",
+        "--task-file",
+        "/repos/demo/task.md",
+        "--name",
+        "codex-run",
+        "--read-only",
+        "--json",
+      ],
+      { cwd: "/repos/demo" },
+    );
+    expect(startRes.exitCode).toBe(0);
+
+    const codexList = await harness.behavior.runCli([
+      "list",
+      "--backend",
+      "codex",
+      "--json",
+    ]);
+    expect(codexList.exitCode).toBe(0);
+    expect(JSON.parse(codexList.stdout).runs.map((r: { sessionId: string }) => r.sessionId)).toEqual([
+      "codex_1",
+    ]);
+
+    const claudeList = await harness.behavior.runCli([
+      "list",
+      "--backend",
+      "claude",
+      "--json",
+    ]);
+    expect(claudeList.exitCode).toBe(0);
+    expect(JSON.parse(claudeList.stdout).runs.map((r: { sessionId: string }) => r.sessionId)).toEqual([
+      "session_old_claude",
+    ]);
+
+    const textList = await harness.behavior.runCli(["list"]);
+    expect(textList.exitCode).toBe(0);
+    expect(textList.stdout).toContain("codex  codex_1");
+    expect(textList.stdout).toContain("claude  session_old_claude");
 
     await harness.lifecycle.dispose();
   });

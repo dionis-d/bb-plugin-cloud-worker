@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { EFFORT_LEVELS, TASK_TIERS, type CloudRun } from "./cloud.ts";
+import {
+  CLOUD_BACKENDS,
+  EFFORT_LEVELS,
+  TASK_TIERS,
+  type CloudBackend,
+  type CloudRun,
+} from "./cloud.ts";
 
 export interface RunKvStore {
   get<T>(key: string): Promise<T | undefined>;
@@ -13,7 +19,9 @@ const MAX_LIST_LIMIT = 100;
 
 export const cloudRunSchema = z.object({
   sessionId: z.string().min(1),
-  url: z.string().url(),
+  backend: z.enum(CLOUD_BACKENDS).default("claude"),
+  url: z.string().url().nullable(),
+  envId: z.string().nullable().default(null),
   name: z.string().min(1),
   repoPath: z.string().min(1),
   commit: z.string().min(1),
@@ -46,7 +54,7 @@ export async function getRun(
 
 export async function listRuns(
   kv: RunKvStore,
-  options?: { limit?: number },
+  options?: { limit?: number; backend?: CloudBackend },
 ): Promise<CloudRun[]> {
   const requested = options?.limit ?? DEFAULT_LIST_LIMIT;
   const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.trunc(requested)));
@@ -57,9 +65,13 @@ export async function listRuns(
   const runs: CloudRun[] = [];
   for (const row of rows) {
     const parsed = cloudRunSchema.safeParse(row);
-    if (parsed.success) {
-      runs.push(parsed.data);
+    if (!parsed.success) {
+      continue;
     }
+    if (options?.backend && parsed.data.backend !== options.backend) {
+      continue;
+    }
+    runs.push(parsed.data);
   }
 
   runs.sort((a, b) => {
