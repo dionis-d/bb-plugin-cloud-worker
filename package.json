@@ -1,8 +1,8 @@
 {
   "name": "bb-plugin-cloud-worker",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
-  "description": "Offload heavy coding, builds, and tests to Claude Cloud or Codex Cloud with a native Codex Cloud provider and CLI.",
+  "description": "Run builds, tests, and coding tasks in Claude Cloud or Codex Cloud so your machine stays free for local work.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -10,9 +10,13 @@
   },
   "keywords": [
     "bb-plugin",
-    "claude",
-    "codex",
-    "cloud-worker"
+    "claude-cloud",
+    "codex-cloud",
+    "remote",
+    "offload",
+    "background-tasks",
+    "anthropic",
+    "openai"
   ],
   "files": [
     "server.ts",
@@ -34,7 +38,7 @@
   },
   "bb": {
     "name": "Cloud Worker",
-    "description": "Offload heavy coding, builds, and tests to Claude Cloud or Codex Cloud with a native Codex Cloud provider and CLI.",
+    "description": "Run builds, tests, and coding tasks in Claude Cloud or Codex Cloud so your machine stays free for local work.",
     "branding": {
       "icon": "Cloud"
     },
